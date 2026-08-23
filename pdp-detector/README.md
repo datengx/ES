@@ -58,11 +58,15 @@ better than the detector it backs up.
 
 **Dilation is free**, so #2 costs nothing to fix:
 
-| preset | dilations | MMAC | params | RF px | x86 ref ms | budget | RF target |
-|---|---|---|---|---|---|---|---|
-| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 10.1 | ✗ | ✗ |
-| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 12.4 | ✗ | ✓ |
-| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.3** | ✓ | ✓ |
+| preset | dilations | MMAC | params | RF px | 1 thr | 4 thr | budget | RF target |
+|---|---|---|---|---|---|---|---|---|
+| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 9.5 ms | 2.80 ms | ✗ | ✗ |
+| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 13.1 ms | 3.59 ms | ✗ | ✓ |
+| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.4 ms** | **2.09 ms** | ✓ | ✓ |
+
+Host reference timings (Xeon 2.8 GHz), useful only for comparing presets — not
+A53 numbers. The NEON path is cross-compiled and validated separately
+(`make -C runtime aarch64`, run under qemu: max diff vs PyTorch 5.96e-06).
 
 Dilation is free in FLOPs but **not** in wall clock: `spec` and `rf120` have
 identical MACs, yet rf120 measures 22% slower because a dilation-8 kernel

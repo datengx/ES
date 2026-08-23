@@ -30,17 +30,20 @@ int main(int argc, char **argv)
     float *in, *out;
     size_t in_elems, out_elems;
     long n_frames = 1, i;
+    int n_threads = 1;
     int rc;
     double t0, t1, best = 1e30, total = 0.0;
 
     if (argc < 4) {
         fprintf(stderr,
-                "usage: %s <model.bin> <input.f32> <output.f32> [n_frames]\n",
-                argv[0]);
+                "usage: %s <model.bin> <input.f32> <output.f32> "
+                "[n_frames] [n_threads]\n", argv[0]);
         return 2;
     }
     if (argc > 4) n_frames = strtol(argv[4], NULL, 10);
     if (n_frames < 1) n_frames = 1;
+    if (argc > 5) n_threads = (int)strtol(argv[5], NULL, 10);
+    if (n_threads < 1) n_threads = 1;
 
     rc = pdpnet_load(&net, argv[1]);
     if (rc != 0) {
@@ -54,6 +57,11 @@ int main(int argc, char **argv)
     fprintf(stderr, "model: %ux%u -> %u ch %ux%u, %u layers, downscale %u\n",
             net.input_h, net.input_w, net.layers[net.n_layers - 1].cout,
             net.feat_h, net.feat_w, net.n_layers, net.downscale);
+
+    if (n_threads > 1 && pdpnet_set_threads(&net, n_threads) != 0) {
+        fprintf(stderr, "warning: could not start %d threads\n", n_threads);
+        n_threads = 1;
+    }
 
     in = (float *)malloc(in_elems * sizeof(float));
     out = (float *)malloc(out_elems * sizeof(float));
@@ -83,8 +91,9 @@ int main(int argc, char **argv)
         }
     }
 
-    fprintf(stderr, "%ld frames: mean %.3f ms, best %.3f ms (single core)\n",
-            n_frames, total / (double)n_frames, best);
+    fprintf(stderr, "%ld frames: mean %.3f ms, best %.3f ms (%d thread%s)\n",
+            n_frames, total / (double)n_frames, best, n_threads,
+            n_threads == 1 ? "" : "s");
 
     fclose(fi);
     fclose(fo);

@@ -1,5 +1,6 @@
 #include "pdpnet.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,6 +187,7 @@ int pdpnet_load(pdpnet *net, const char *path)
 void pdpnet_free(pdpnet *net)
 {
     if (!net) return;
+    pdpnet_set_threads(net, 1);
     free(net->blob);
     free(net->scratch_a);
     free(net->scratch_b);
@@ -225,105 +227,133 @@ void pdpnet_space_to_depth(const float *src, float *dst, uint32_t c,
 
 /* 3x3 'same' convolution with dilation, stride 1.
  *
- * Loop order is oc -> oy -> ic -> ox with the 3x3 taps unrolled.  Hoisting the
- * input-channel loop above the x loop lets the accumulator row stay in L1 while
- * each input row is streamed once per (oc, ic) pair; the vertical bounds are
- * resolved before the inner loop so no tap is ever branch-tested per pixel. */
-void pdpnet_conv3x3(const pdpnet_layer *l, const float *src, float *dst,
-                    uint32_t h, uint32_t w)
+ * Loop order and blocking are the whole story here.  The obvious ordering --
+ * accumulate straight into the destination plane, one input channel at a time
+ * -- makes the output tensor the hot data: for cin=cout=48 it reads and writes
+ * a 30x30 plane 48*48*3 times, about 50 MB of traffic for 18 MMAC of work.
+ * That is an arithmetic intensity of well under one MAC per byte, and on any
+ * machine it means the convolution runs at memory speed, not FLOP speed.
+ *
+ * Instead:
+ *
+ *   - Accumulate one output ROW at a time in a small stack buffer.  A row is
+ *     `w` floats (120 bytes at 30 wide), so it stays in L1 across the entire
+ *     input-channel loop and the destination plane is written exactly once.
+ *
+ *   - Block output channels by OC_BLOCK.  Every input value loaded is then
+ *     used by OC_BLOCK output channels before being evicted, cutting input
+ *     traffic by the same factor.
+ *
+ *   - Keep `ox` innermost and contiguous over the interior span, where all
+ *     three taps are in bounds, so the compiler vectorises it cleanly and no
+ *     tap is branch-tested per pixel.  Edges are handled separately.
+ */
+#define PDPNET_OC_BLOCK 4
+#define PDPNET_MAX_W 512
+
+static void pdpnet_conv3x3_range(const pdpnet_layer *l, const float *src,
+                                 float *dst, uint32_t h, uint32_t w,
+                                 uint32_t oc_begin, uint32_t oc_end)
 {
     const int d = (int)l->dilation;
     const size_t plane = (size_t)h * w;
-    uint32_t oc, ic;
-    int oy, ox, ky;
+    const int iw = (int)w;
+    float acc[PDPNET_OC_BLOCK][PDPNET_MAX_W];
+    uint32_t oc0, ic;
+    int oy, ox, ky, j;
 
-    for (oc = 0; oc < l->cout; ++oc) {
-        float *out = dst + (size_t)oc * plane;
-        const float bias = l->bias[oc];
+    /* Interior span where every tap is in bounds. */
+    int x0 = d < iw ? d : iw;
+    int x1 = iw - d > 0 ? iw - d : 0;
+    if (x1 < x0) x1 = x0;
 
-        for (ox = 0; ox < (int)plane; ++ox) out[ox] = bias;
+    if (iw > PDPNET_MAX_W) {          /* refuse rather than smash the stack */
+        return;
+    }
 
-        for (ic = 0; ic < l->cin; ++ic) {
-            const float *in = src + (size_t)ic * plane;
-            const float *wt = l->weight +
-                              ((size_t)oc * l->cin + ic) * 9u;
+    for (oc0 = oc_begin; oc0 < oc_end; oc0 += PDPNET_OC_BLOCK) {
+        const uint32_t ocb = (oc_end - oc0) < PDPNET_OC_BLOCK
+                             ? (oc_end - oc0) : PDPNET_OC_BLOCK;
 
-            for (oy = 0; oy < (int)h; ++oy) {
-                float *o = out + (size_t)oy * w;
+        for (oy = 0; oy < (int)h; ++oy) {
+            for (j = 0; j < (int)ocb; ++j) {
+                const float b = l->bias[oc0 + j];
+                for (ox = 0; ox < iw; ++ox) acc[j][ox] = b;
+            }
+
+            for (ic = 0; ic < l->cin; ++ic) {
+                const float *in = src + (size_t)ic * plane;
 
                 for (ky = 0; ky < 3; ++ky) {
                     const int row = oy + (ky - 1) * d;
                     const float *ir;
-                    float w0, w1, w2;
-                    int x0, x1;
-
                     if (row < 0 || row >= (int)h) continue;
-                    ir = in + (size_t)row * w;
-                    w0 = wt[ky * 3 + 0];
-                    w1 = wt[ky * 3 + 1];
-                    w2 = wt[ky * 3 + 2];
+                    ir = in + (size_t)row * iw;
 
-                    /* Interior span where all three taps are in bounds, so the
-                     * hot loop carries no per-pixel branches. */
-                    x0 = d;
-                    x1 = (int)w - d;
-                    if (x0 > (int)w) x0 = (int)w;
-                    if (x1 < x0) x1 = x0;
+                    for (j = 0; j < (int)ocb; ++j) {
+                        const float *wt = l->weight +
+                            ((size_t)(oc0 + j) * l->cin + ic) * 9u + ky * 3;
+                        const float w0 = wt[0], w1 = wt[1], w2 = wt[2];
+                        float *a = acc[j];
 
-                    /* Left edge. */
-                    for (ox = 0; ox < x0 && ox < (int)w; ++ox) {
-                        float acc = o[ox];
-                        if (ox - d >= 0)      acc += w0 * ir[ox - d];
-                        acc += w1 * ir[ox];
-                        if (ox + d < (int)w)  acc += w2 * ir[ox + d];
-                        o[ox] = acc;
-                    }
-
-#ifdef PDPNET_NEON
-                    {
-                        const float32x4_t v0 = vdupq_n_f32(w0);
-                        const float32x4_t v1 = vdupq_n_f32(w1);
-                        const float32x4_t v2 = vdupq_n_f32(w2);
-                        for (; ox + 3 < x1; ox += 4) {
-                            float32x4_t a = vld1q_f32(o + ox);
-                            a = vfmaq_f32(a, v0, vld1q_f32(ir + ox - d));
-                            a = vfmaq_f32(a, v1, vld1q_f32(ir + ox));
-                            a = vfmaq_f32(a, v2, vld1q_f32(ir + ox + d));
-                            vst1q_f32(o + ox, a);
+                        for (ox = 0; ox < x0; ++ox) {
+                            float v = a[ox] + w1 * ir[ox];
+                            if (ox - d >= 0) v += w0 * ir[ox - d];
+                            if (ox + d < iw) v += w2 * ir[ox + d];
+                            a[ox] = v;
                         }
-                    }
+#ifdef PDPNET_NEON
+                        {
+                            const float32x4_t v0 = vdupq_n_f32(w0);
+                            const float32x4_t v1 = vdupq_n_f32(w1);
+                            const float32x4_t v2 = vdupq_n_f32(w2);
+                            for (ox = x0; ox + 3 < x1; ox += 4) {
+                                float32x4_t t = vld1q_f32(a + ox);
+                                t = vfmaq_f32(t, v0, vld1q_f32(ir + ox - d));
+                                t = vfmaq_f32(t, v1, vld1q_f32(ir + ox));
+                                t = vfmaq_f32(t, v2, vld1q_f32(ir + ox + d));
+                                vst1q_f32(a + ox, t);
+                            }
+                        }
+#else
+                        ox = x0;
 #endif
-                    for (; ox < x1; ++ox)
-                        o[ox] += w0 * ir[ox - d] + w1 * ir[ox] + w2 * ir[ox + d];
+                        for (; ox < x1; ++ox)
+                            a[ox] += w0 * ir[ox - d] + w1 * ir[ox]
+                                   + w2 * ir[ox + d];
 
-                    /* Right edge. */
-                    for (; ox < (int)w; ++ox) {
-                        float acc = o[ox];
-                        if (ox - d >= 0)     acc += w0 * ir[ox - d];
-                        acc += w1 * ir[ox];
-                        if (ox + d < (int)w) acc += w2 * ir[ox + d];
-                        o[ox] = acc;
+                        for (; ox < iw; ++ox) {
+                            float v = a[ox] + w1 * ir[ox];
+                            if (ox - d >= 0) v += w0 * ir[ox - d];
+                            if (ox + d < iw) v += w2 * ir[ox + d];
+                            a[ox] = v;
+                        }
                     }
                 }
             }
-        }
 
-        if (l->relu) {
-            size_t i;
-            for (i = 0; i < plane; ++i)
-                if (out[i] < 0.0f) out[i] = 0.0f;
+            for (j = 0; j < (int)ocb; ++j) {
+                float *o = dst + (size_t)(oc0 + j) * plane + (size_t)oy * iw;
+                if (l->relu) {
+                    for (ox = 0; ox < iw; ++ox)
+                        o[ox] = acc[j][ox] > 0.0f ? acc[j][ox] : 0.0f;
+                } else {
+                    for (ox = 0; ox < iw; ++ox) o[ox] = acc[j][ox];
+                }
+            }
         }
     }
 }
 
-void pdpnet_conv1x1(const pdpnet_layer *l, const float *src, float *dst,
-                    uint32_t h, uint32_t w)
+static void pdpnet_conv1x1_range(const pdpnet_layer *l, const float *src,
+                                 float *dst, uint32_t h, uint32_t w,
+                                 uint32_t oc_begin, uint32_t oc_end)
 {
     const size_t plane = (size_t)h * w;
     uint32_t oc, ic;
     size_t i;
 
-    for (oc = 0; oc < l->cout; ++oc) {
+    for (oc = oc_begin; oc < oc_end; ++oc) {
         float *out = dst + (size_t)oc * plane;
         const float bias = l->bias[oc];
         for (i = 0; i < plane; ++i) out[i] = bias;
@@ -348,6 +378,169 @@ void pdpnet_conv1x1(const pdpnet_layer *l, const float *src, float *dst,
     }
 }
 
+void pdpnet_conv3x3(const pdpnet_layer *l, const float *src, float *dst,
+                    uint32_t h, uint32_t w)
+{
+    pdpnet_conv3x3_range(l, src, dst, h, w, 0, l->cout);
+}
+
+void pdpnet_conv1x1(const pdpnet_layer *l, const float *src, float *dst,
+                    uint32_t h, uint32_t w)
+{
+    pdpnet_conv1x1_range(l, src, dst, h, w, 0, l->cout);
+}
+
+static void pdpnet_conv_range(const pdpnet_layer *l, const float *src,
+                              float *dst, uint32_t h, uint32_t w,
+                              uint32_t oc_begin, uint32_t oc_end)
+{
+    if (l->ksize == 3)
+        pdpnet_conv3x3_range(l, src, dst, h, w, oc_begin, oc_end);
+    else
+        pdpnet_conv1x1_range(l, src, dst, h, w, oc_begin, oc_end);
+}
+
+/* ---------------------------------------------------------------- threads
+ *
+ * Split by output channel rather than by image rows.  Rows would need a halo
+ * above and below each strip, and at 30x30 with dilation up to 8 the halo is
+ * most of the tensor; channels partition with no overlap at all, and cout
+ * (32-48) divides sensibly over four cores.
+ */
+
+typedef struct {
+    const pdpnet_layer *layer;
+    const float *src;
+    float *dst;
+    uint32_t h, w, oc_begin, oc_end;
+} pdpnet_job;
+
+struct pdpnet_pool {
+    pthread_t threads[PDPNET_MAX_THREADS];
+    pthread_mutex_t mutex;
+    pthread_cond_t work_ready, work_done;
+    pdpnet_job jobs[PDPNET_MAX_THREADS];
+    int n_threads, generation, n_pending, shutdown;
+};
+
+typedef struct { pdpnet_pool *pool; int id; } pdpnet_worker_arg;
+
+static void *pdpnet_worker(void *arg)
+{
+    pdpnet_worker_arg *wa = (pdpnet_worker_arg *)arg;
+    pdpnet_pool *p = wa->pool;
+    int id = wa->id, seen;
+
+    free(wa);
+    pthread_mutex_lock(&p->mutex);
+    seen = p->generation;
+    pthread_mutex_unlock(&p->mutex);
+
+    for (;;) {
+        pdpnet_job job;
+
+        pthread_mutex_lock(&p->mutex);
+        while (p->generation == seen && !p->shutdown)
+            pthread_cond_wait(&p->work_ready, &p->mutex);
+        if (p->shutdown) { pthread_mutex_unlock(&p->mutex); return NULL; }
+        seen = p->generation;
+        job = p->jobs[id];
+        pthread_mutex_unlock(&p->mutex);
+
+        if (job.oc_end > job.oc_begin)
+            pdpnet_conv_range(job.layer, job.src, job.dst, job.h, job.w,
+                              job.oc_begin, job.oc_end);
+
+        pthread_mutex_lock(&p->mutex);
+        if (--p->n_pending == 0) pthread_cond_signal(&p->work_done);
+        pthread_mutex_unlock(&p->mutex);
+    }
+}
+
+int pdpnet_set_threads(pdpnet *net, int n)
+{
+    pdpnet_pool *p;
+    int i;
+
+    if (!net) return PDPNET_E_SHAPE;
+    if (net->pool) {
+        pdpnet_pool *old = net->pool;
+        pthread_mutex_lock(&old->mutex);
+        old->shutdown = 1;
+        old->generation++;
+        pthread_cond_broadcast(&old->work_ready);
+        pthread_mutex_unlock(&old->mutex);
+        for (i = 1; i < old->n_threads; ++i)
+            pthread_join(old->threads[i], NULL);
+        pthread_mutex_destroy(&old->mutex);
+        pthread_cond_destroy(&old->work_ready);
+        pthread_cond_destroy(&old->work_done);
+        free(old);
+        net->pool = NULL;
+    }
+    if (n <= 1) return PDPNET_OK;
+    if (n > PDPNET_MAX_THREADS) n = PDPNET_MAX_THREADS;
+
+    p = (pdpnet_pool *)calloc(1, sizeof(*p));
+    if (!p) return PDPNET_E_MEM;
+    p->n_threads = n;
+    pthread_mutex_init(&p->mutex, NULL);
+    pthread_cond_init(&p->work_ready, NULL);
+    pthread_cond_init(&p->work_done, NULL);
+    for (i = 1; i < n; ++i) {
+        pdpnet_worker_arg *wa = (pdpnet_worker_arg *)malloc(sizeof(*wa));
+        if (!wa) { p->n_threads = i; break; }
+        wa->pool = p; wa->id = i;
+        if (pthread_create(&p->threads[i], NULL, pdpnet_worker, wa) != 0) {
+            free(wa);
+            p->n_threads = i;
+            break;
+        }
+    }
+    net->pool = p;
+    return PDPNET_OK;
+}
+
+static void pdpnet_layer_run(pdpnet *net, const pdpnet_layer *l,
+                             const float *src, float *dst)
+{
+    pdpnet_pool *p = net->pool;
+    uint32_t per, i;
+
+    if (!p || p->n_threads <= 1 || l->cout < (uint32_t)p->n_threads * 2) {
+        pdpnet_conv_range(l, src, dst, net->feat_h, net->feat_w, 0, l->cout);
+        return;
+    }
+
+    /* Round the split up to whole OC_BLOCK groups so no thread is handed a
+     * ragged block and the blocked kernel stays on its fast path. */
+    per = (l->cout + (uint32_t)p->n_threads - 1) / (uint32_t)p->n_threads;
+    per = ((per + PDPNET_OC_BLOCK - 1) / PDPNET_OC_BLOCK) * PDPNET_OC_BLOCK;
+
+    pthread_mutex_lock(&p->mutex);
+    for (i = 0; i < (uint32_t)p->n_threads; ++i) {
+        uint32_t b = i * per, e = b + per;
+        if (b > l->cout) b = l->cout;
+        if (e > l->cout) e = l->cout;
+        p->jobs[i].layer = l; p->jobs[i].src = src; p->jobs[i].dst = dst;
+        p->jobs[i].h = net->feat_h; p->jobs[i].w = net->feat_w;
+        p->jobs[i].oc_begin = b; p->jobs[i].oc_end = e;
+    }
+    p->n_pending = p->n_threads - 1;
+    p->generation++;
+    pthread_cond_broadcast(&p->work_ready);
+    pthread_mutex_unlock(&p->mutex);
+
+    /* The calling thread takes slot 0 rather than idling. */
+    if (p->jobs[0].oc_end > p->jobs[0].oc_begin)
+        pdpnet_conv_range(l, src, dst, net->feat_h, net->feat_w,
+                          p->jobs[0].oc_begin, p->jobs[0].oc_end);
+
+    pthread_mutex_lock(&p->mutex);
+    while (p->n_pending > 0) pthread_cond_wait(&p->work_done, &p->mutex);
+    pthread_mutex_unlock(&p->mutex);
+}
+
 int pdpnet_run(pdpnet *net, const float *input, float *output)
 {
     float *cur, *nxt, *tmp;
@@ -365,10 +558,7 @@ int pdpnet_run(pdpnet *net, const float *input, float *output)
         const pdpnet_layer *l = &net->layers[i];
         float *dst = (i + 1 == net->n_layers) ? output : nxt;
 
-        if (l->ksize == 3)
-            pdpnet_conv3x3(l, cur, dst, net->feat_h, net->feat_w);
-        else
-            pdpnet_conv1x1(l, cur, dst, net->feat_h, net->feat_w);
+        pdpnet_layer_run(net, l, cur, dst);
 
         if (i + 1 != net->n_layers) {
             tmp = cur; cur = nxt; nxt = tmp;

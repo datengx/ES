@@ -35,10 +35,17 @@ typedef struct {
     const float *bias;   /* [cout] */
 } pdpnet_layer;
 
+#ifndef PDPNET_MAX_THREADS
+#define PDPNET_MAX_THREADS 8
+#endif
+
+typedef struct pdpnet_pool pdpnet_pool;
+
 typedef struct {
     uint32_t downscale, in_channels, input_h, input_w, feat_h, feat_w;
     uint32_t n_layers;
     pdpnet_layer layers[PDPNET_MAX_LAYERS];
+    pdpnet_pool *pool;   /* NULL = run single-threaded */
 
     void *blob;       /* owned; layer pointers alias into it */
     size_t blob_size;
@@ -49,6 +56,13 @@ typedef struct {
 
 /* Returns 0 on success, negative on error. */
 int  pdpnet_load(pdpnet *net, const char *path);
+
+/* Spin up `n` worker threads (1 = single-threaded).  The deployment budget is
+ * stated across four cores, so this is what a benchmark has to exercise.
+ * Work is split by output channel: each thread owns a disjoint set of output
+ * planes, so there is no sharing inside a layer and only one barrier between
+ * layers.  Call once after load; pdpnet_free tears the pool down. */
+int  pdpnet_set_threads(pdpnet *net, int n);
 int  pdpnet_load_mem(pdpnet *net, const void *data, size_t size);
 void pdpnet_free(pdpnet *net);
 

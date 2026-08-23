@@ -104,44 +104,69 @@ and half the measured time of the other two while reaching the same receptive
 field. Train `rf120` if you find `tiny` underfits — but measure that, do not
 assume it.
 
+## Measured runtime
+
+Reference C, `-O3`, no `-ffast-math`. Best-of-400 frames on a Xeon @ 2.8 GHz
+with 4 cores. Threading splits by output channel; parity with PyTorch holds at
+every thread count (`test_threading_does_not_change_results`).
+
+| preset | MMAC | 1 thread | 2 threads | 4 threads | scaling |
+|---|---|---|---|---|---|
+| `spec` | 43.68 | 9.48 ms | 4.88 ms | **2.80 ms** | 3.38x |
+| `rf120` | 43.68 | 13.10 ms | 6.62 ms | **3.59 ms** | 3.65x |
+| `tiny` | 22.38 | 6.41 ms | 3.35 ms | **2.09 ms** | 3.07x |
+
+These are a *relative* measure between presets and a check that threading
+works. They are not A53 numbers and must not be quoted as such.
+
+### The kernel is not close to peak
+
+`spec` at 9.48 ms single-thread is 4.6 GMAC/s, or 1.65 MAC/cycle at 2.8 GHz —
+about **10% of AVX2 peak** (16 MAC/cycle). The cause is shape, not code: the
+feature map is 30 wide, so the interior span the inner loop vectorises over is
+28 elements, i.e. 3.5 AVX vectors with peeling and remainder around them.
+
+The fix would be to vectorise over *output channels* instead of `ox`, which
+needs the weights repacked into an oc-blocked layout at load time. That is
+worth doing if and only if the on-target benchmark says FP32 misses the
+budget — and note it matters less on the actual target, where NEON is 4 wide
+rather than 8, so a 28-element span is 7 full vectors rather than 3.5.
+
+### NEON path: correct, unmeasured
+
+The host build never compiles the NEON code, so host parity says nothing about
+the kernels that ship. `make aarch64` cross-compiles for Cortex-A53 and the
+result runs under `qemu-aarch64-static`:
+
+```
+aarch64 NEON build vs PyTorch, 64 frames:  max |diff| = 5.96e-06   PASS
+```
+
+That validates **correctness** of the NEON kernels. Emulated timings are
+meaningless and are not reported.
+
 ## Projected Cortex-A53 cost
 
-This cannot be measured here; the numbers below are an arithmetic floor and
-**must be confirmed on target under sustained load**.
+Still a projection — it must be confirmed on target under sustained load.
 
 A Cortex-A53 has a 128-bit NEON register file over a 64-bit datapath: a q-form
 `FMLA` issues as two 64-bit micro-ops, giving 4 FP32 MACs per 2 cycles, i.e.
-**2 MAC/cycle/core**. At 1.6 GHz that is 3.2 GMAC/s per core, 12.8 GMAC/s
-across four.
+**2 MAC/cycle/core**. At 1.6 GHz that is 3.2 GMAC/s per core.
 
-| preset | MMAC | 4-core floor (100% eff.) | realistic @ 35-55% | fits 5 ms? |
+Taking 40-60% of that for a hand-written direct convolution, and the ~3.1-3.6x
+thread scaling measured above:
+
+| preset | MMAC | per core | across 4 cores | fits 5 ms? |
 |---|---|---|---|---|
-| `spec` / `rf120` | 43.68 | 3.4 ms | **6.2 - 9.8 ms** | no |
-| `tiny` | 22.38 | 1.7 ms | **3.2 - 5.0 ms** | marginal |
+| `spec` / `rf120` | 43.68 | 22.8 - 34.1 ms | **6.7 - 10.0 ms** | no |
+| `tiny` | 22.38 | 11.7 - 17.5 ms | **3.8 - 5.7 ms** | marginal |
 
-35-55% of peak is the realistic band for a hand-written direct convolution on
-this core; the dilation penalty measured above pushes `rf120` toward the worse
-end, and DVFS backing off 1.6 GHz once the SoC warms makes all of these
-optimistic. Benchmark for minutes, not seconds.
+DVFS backing off 1.6 GHz once the SoC warms makes all of these optimistic.
+Benchmark for minutes, not seconds.
 
-**Context that matters:** in the cascade, this cost is paid only on frames
+**Context that matters:** in the cascade this cost is paid only on frames
 where the classical detector already returned fewer than three capstones. At a
-95% classical success rate the amortised cost is ~5% of these numbers, so even
-`spec` at 9.8 ms averages under 0.5 ms per frame. The 5 ms budget is a
-worst-case latency bound, not a throughput bound, and which of those you are
-actually constrained by should decide the preset.
-
-Switch with one flag:
-
-```bash
-python -m pdp.train.cli --preset rf120 ...
-```
-
-## What is not counted
-
-- `pixel_unshuffle` is a memory reshuffle: 0 MAC, 0 params, lossless.
-- BatchNorm adds 2 params/channel while training and folds into the conv
-  weights at export, so it is excluded from the deployed parameter count.
-  Folding is verified numerically (`test_bn_folding_preserves_output`).
-- Bias terms appear only after folding; the analytic table counts the fused
-  head bias.
+95% classical success rate the amortised cost is ~5% of the above, so even
+`spec` at 10 ms averages under 0.5 ms per frame. The 5 ms budget is a
+worst-case latency bound, not a throughput bound, and which of those actually
+constrains you should decide the preset.

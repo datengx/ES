@@ -112,15 +112,26 @@ def have_cc():
     return shutil.which("cc") or shutil.which("gcc")
 
 
-@pytest.fixture(scope="module")
-def parity_binary(tmp_path_factory):
+@pytest.fixture
+def parity_binary():
+    """Host binary, rebuilt on demand.
+
+    Function-scoped rather than module-scoped on purpose: the cross-target
+    test cleans the build directory out from under the host binary, so a
+    cached path from an earlier test can point at a file that no longer
+    exists.
+    """
     if not have_cc():
         pytest.skip("no C compiler")
+    binary = RUNTIME / "pdpnet_parity"
+    if not binary.exists():
+        subprocess.run(["make", "-C", str(RUNTIME), "clean"],
+                       capture_output=True, check=False)
     r = subprocess.run(["make", "-C", str(RUNTIME)], capture_output=True,
                        text=True, check=False)
-    if r.returncode != 0:
+    if r.returncode != 0 or not binary.exists():
         pytest.skip(f"runtime build failed:\n{r.stdout}\n{r.stderr}")
-    return RUNTIME / "pdpnet_parity"
+    return binary
 
 
 @pytest.mark.parametrize("preset", ["spec", "rf120", "tiny"])
@@ -180,3 +191,77 @@ def test_c_runtime_rejects_inconsistent_shapes(parity_binary, tmp_path):
                         capture_output=True, text=True, check=False)
     assert r2.returncode != 0
     assert "truncated" in r2.stderr.lower() or "shape" in r2.stderr.lower()
+
+
+# ------------------------------------------------------- cross-target (NEON)
+
+def have_aarch64():
+    return (shutil.which("aarch64-linux-gnu-gcc")
+            and shutil.which("qemu-aarch64-static")
+            and Path("/usr/aarch64-linux-gnu").is_dir())
+
+
+@pytest.mark.skipif(not have_aarch64(),
+                    reason="no aarch64 cross toolchain / qemu-user")
+def test_neon_kernels_match_pytorch(tmp_path):
+    """The host build never compiles the NEON path, so host parity proves
+    nothing about the kernels that actually ship.  Cross-compile for
+    Cortex-A53 and run under emulation: this checks correctness of the NEON
+    code, not its speed (emulated timings are meaningless)."""
+    r = subprocess.run(["make", "-C", str(RUNTIME), "aarch64"],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        pytest.skip(f"cross build failed:\n{r.stdout}\n{r.stderr}")
+
+    binary = RUNTIME / "pdpnet_parity_aarch64"
+    assert binary.exists()
+
+    f = fold_model(trained_ish("tiny"))
+    blob = tmp_path / "m.bin"
+    export_blob(f, blob)
+
+    n = 32
+    x = np.random.default_rng(0).random((n, 1, 120, 120), dtype=np.float32)
+    save_tensor(x, tmp_path / "in.f32")
+
+    run = subprocess.run(
+        ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu", str(binary),
+         str(blob), str(tmp_path / "in.f32"), str(tmp_path / "out.f32"), str(n)],
+        capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stderr
+
+    with torch.no_grad():
+        ref = f(torch.from_numpy(x)).numpy()
+    got = load_tensor(tmp_path / "out.f32", ref.shape)
+    assert np.abs(ref - got).max() < 2e-4
+
+    # Rebuild the host binary the other tests depend on.  A plain `make` is
+    # not enough: the cross build leaves aarch64 object files that are newer
+    # than their sources, so make would happily link them with the host
+    # compiler.  Clean first.
+    subprocess.run(["make", "-C", str(RUNTIME), "clean"],
+                   capture_output=True, check=False)
+    subprocess.run(["make", "-C", str(RUNTIME)], capture_output=True, check=False)
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_threading_does_not_change_results(parity_binary, tmp_path, threads):
+    """Work is split by output channel; the split must not alter the answer."""
+    f = fold_model(trained_ish("tiny"))
+    blob = tmp_path / "m.bin"
+    export_blob(f, blob)
+
+    n = 24
+    x = np.random.default_rng(1).random((n, 1, 120, 120), dtype=np.float32)
+    save_tensor(x, tmp_path / "in.f32")
+    out = tmp_path / f"out{threads}.f32"
+
+    r = subprocess.run([str(parity_binary), str(blob), str(tmp_path / "in.f32"),
+                        str(out), str(n), str(threads)],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+
+    with torch.no_grad():
+        ref = f(torch.from_numpy(x)).numpy()
+    got = load_tensor(out, ref.shape)
+    assert np.abs(ref - got).max() < 2e-4
