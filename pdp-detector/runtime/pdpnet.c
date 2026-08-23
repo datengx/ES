@@ -64,7 +64,18 @@ int pdpnet_load_mem(pdpnet *net, const void *data, size_t size)
 
     if (net->n_layers == 0 || net->n_layers > PDPNET_MAX_LAYERS)
         return PDPNET_E_LAYERS;
-    if (net->downscale == 0 || net->feat_h == 0 || net->feat_w == 0)
+    if (net->downscale == 0 || net->feat_h == 0 || net->feat_w == 0 ||
+        net->in_channels == 0 || net->input_h == 0 || net->input_w == 0)
+        return PDPNET_E_SHAPE;
+
+    /* The blob declares both the input size and the feature-map size, and
+     * space_to_depth derives its own output extent from input/downscale.  If
+     * those disagree, every convolution afterwards indexes a buffer sized for
+     * one shape using strides from another.  Check rather than trust: a blob
+     * is a file, and files can be truncated, stale, or from another build. */
+    if (net->input_h % net->downscale || net->input_w % net->downscale ||
+        net->input_h / net->downscale != net->feat_h ||
+        net->input_w / net->downscale != net->feat_w)
         return PDPNET_E_SHAPE;
 
     net->blob = malloc(size);
@@ -105,6 +116,25 @@ int pdpnet_load_mem(pdpnet *net, const void *data, size_t size)
         nw = (size_t)l->cout * l->cin * l->ksize * l->ksize * sizeof(float);
         nb = (size_t)l->cout * sizeof(float);
         if (off + nw + nb > size) { pdpnet_free(net); return PDPNET_E_TRUNC; }
+
+        /* Weights are read as float through pointers into the blob, so the
+         * offsets must be float-aligned.  The format keeps them so by
+         * construction (every field is 4 bytes), but a hand-edited or
+         * mis-generated blob would otherwise be undefined behaviour rather
+         * than an error. */
+        if (off % sizeof(float)) { pdpnet_free(net); return PDPNET_E_SHAPE; }
+
+        /* The first layer consumes the space-to-depth output, so its input
+         * channel count is pinned by the header. */
+        if (i == 0 &&
+            l->cin != net->in_channels * net->downscale * net->downscale) {
+            pdpnet_free(net);
+            return PDPNET_E_SHAPE;
+        }
+        if (i > 0 && l->cin != net->layers[i - 1].cout) {
+            pdpnet_free(net);
+            return PDPNET_E_SHAPE;
+        }
 
         /* Alias into the owned copy: no per-layer allocation, and the weights
          * stay in one contiguous region so the prefetcher sees a linear walk. */

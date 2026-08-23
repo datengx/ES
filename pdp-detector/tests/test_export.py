@@ -153,3 +153,30 @@ def test_c_runtime_rejects_a_corrupt_blob(parity_binary, tmp_path):
                        capture_output=True, text=True, check=False)
     assert r.returncode != 0
     assert "magic" in r.stderr.lower()
+
+
+def test_c_runtime_rejects_inconsistent_shapes(parity_binary, tmp_path):
+    """A blob is a file: it can be stale, truncated, or from another build."""
+    import struct
+
+    f = fold_model(trained_ish("tiny"))
+    good = tmp_path / "good.bin"
+    export_blob(f, good)
+    data = bytearray(good.read_bytes())
+
+    # feat_h no longer equals input_h / downscale.
+    bad = bytearray(data)
+    struct.pack_into("<I", bad, 4 + 5 * 4, 31)      # feat_h field
+    p = tmp_path / "bad_shape.bin"
+    p.write_bytes(bytes(bad))
+    r = subprocess.run([str(parity_binary), str(p), str(p), str(p)],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode != 0 and "shape" in r.stderr.lower()
+
+    # Truncated mid-weights.
+    p2 = tmp_path / "trunc.bin"
+    p2.write_bytes(bytes(data[: len(data) // 2]))
+    r2 = subprocess.run([str(parity_binary), str(p2), str(p2), str(p2)],
+                        capture_output=True, text=True, check=False)
+    assert r2.returncode != 0
+    assert "truncated" in r2.stderr.lower() or "shape" in r2.stderr.lower()
