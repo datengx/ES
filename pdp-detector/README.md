@@ -27,6 +27,7 @@ this repository**, with the check that establishes it:
 | BatchNorm folding | **1.1e-5** max output change | `test_bn_folding_preserves_output` |
 | C runtime vs PyTorch, 3 presets | **3.1e-06** max absolute | `test_c_runtime_matches_pytorch` |
 | Split leakage detection | union-find over code/session components | `tests/test_data.py` |
+| End-to-end decode from predicted centres | **97.5%** with exact centres at 120x120 | `tests/test_decode_rate.py` |
 | End-to-end training convergence | cell recall 0.005 → 0.95 | see [Training](#5-training) |
 
 83 tests, all passing. The C runtime builds warning-clean under
@@ -188,6 +189,30 @@ python -m pdp.eval.cli --ckpt runs/exp1/best.pt --preset rf120 \
 | Centre RMSE | real-easy | ≤ classical's error |
 | False positives / frame | negatives | < 0.01 |
 | End-to-end decode rate | full pipeline | the only number that ultimately matters |
+
+`--decode-rate` measures the last one directly: the three predicted centres
+determine an affine map from module space, so the image is rectified through
+its inverse and handed to a real decoder. If it decodes, the centres were good
+enough to sample the grid — which is the actual question the other three
+metrics only approximate.
+
+`--sensitivity` perturbs *known-good* centres by a controlled amount and
+reports where decoding falls over. On synthetic 120x120 frames with 2.5-4.5 px
+modules and up to 25 degrees of tilt:
+
+| centre error | decode rate |
+|---|---|
+| 0.0 px | 0.975 |
+| 1.0 px | 0.975 |
+| 2.0 px | 0.950 |
+| 3.0 px | 0.875 |
+| 5.0 px | 0.525 |
+
+That is where the 2 px recall bar comes from, and it is a property of your
+optics and code sizes rather than a constant — re-run it on real captures
+before trusting the number. The metric is conservative at high tilt: three
+points give an affine, not a homography, so residual perspective is charged
+against the detector.
 
 The negatives corpus is generated procedurally (`datagen/negatives.py`):
 DataMatrix finders, checkerboards, concentric squares and rings, grilles,

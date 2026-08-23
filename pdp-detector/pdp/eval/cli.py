@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--size", default="120x120")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--json-out", type=Path, default=None)
+    ap.add_argument("--decode-rate", action="store_true",
+                    help="also measure end-to-end decode rate: rectify by the "
+                         "predicted centres and attempt a real decode")
+    ap.add_argument("--sensitivity", action="store_true",
+                    help="decode rate vs injected centre error, on the "
+                         "ground-truth centres -- calibrates the recall bar")
     return ap
 
 
@@ -116,6 +122,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n=== {name} ({len(imgs)} frames) ===")
         for k, v in results[name].items():
             print(f"  {k:18s} {v:.4f}" if isinstance(v, float) else f"  {k:18s} {v}")
+
+        if args.decode_rate:
+            from .decode_rate import decode_rate
+
+            preds = [p[s >= args.threshold][:3] for p, s in zip(pts, scs)]
+            dr = decode_rate(imgs, preds)
+            results[name]["end_to_end"] = dr
+            print(f"  --- end-to-end decode (the number that matters) ---")
+            for k, v in dr.items():
+                print(f"  {k:18s} {v:.4f}" if isinstance(v, float)
+                      else f"  {k:18s} {v}")
+
+        if args.sensitivity:
+            from .decode_rate import sensitivity_curve
+
+            print("  --- decode rate vs centre error (on GT centres) ---")
+            rows = sensitivity_curve(imgs, gts, [0.0, 0.5, 1.0, 2.0, 3.0, 5.0])
+            for r in rows:
+                print(f"    +/-{r['noise_px']:.1f} px -> "
+                      f"decode_rate {r['decode_rate']:.3f}")
+            results[name]["sensitivity"] = rows
+            print("    (the knee is the accuracy this optics/code mix "
+                  "actually demands)")
 
     if args.negatives:
         rng = np.random.default_rng(args.seed)
