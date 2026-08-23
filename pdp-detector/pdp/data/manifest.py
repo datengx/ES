@@ -179,3 +179,43 @@ def summarize(records: Sequence[LabelRecord], man: Manifest) -> str:
             f"{len(sess):3d} sessions  module_px p50={np.percentile(mods,50):.2f}"
         )
     return "\n".join(lines)
+
+
+def split_groups(pairs: Sequence[tuple[str, str]], val_frac: float = 0.15,
+                 test_frac: float = 0.15, seed: int = 0
+                 ) -> dict[str, list[int]]:
+    """Split indices by code/session component, for callers holding raw pairs.
+
+    Same union-find rule as `build_manifest`, but operating on (code_id,
+    session) tuples rather than LabelRecords, so the training pipeline can
+    split in-memory samples without materialising label files.
+
+    Unlike `build_manifest` this does not raise when the corpus collapses to
+    one component -- the caller may legitimately have a corpus that is mostly
+    generated data, which cannot leak.  It returns everything in `train` and
+    the caller decides.
+    """
+    uf = _UnionFind()
+    for code, sess in pairs:
+        uf.union(("code", code or "unknown_code"), ("sess", sess or "unknown_session"))
+
+    comps: dict = defaultdict(list)
+    for i, (code, _) in enumerate(pairs):
+        comps[uf.find(("code", code or "unknown_code"))].append(i)
+
+    keys = list(comps)
+    if len(keys) < 3:
+        return {"train": list(range(len(pairs))), "val": [], "test": []}
+
+    rng = np.random.default_rng(seed)
+    rng.shuffle(keys)
+    total = len(pairs)
+    targets = {"test": test_frac * total, "val": val_frac * total,
+               "train": (1.0 - val_frac - test_frac) * total}
+    out: dict[str, list[int]] = {s: [] for s in SPLITS}
+    sizes = {s: 0 for s in SPLITS}
+    for cid in sorted(keys, key=lambda c: -len(comps[c])):
+        pick = max(SPLITS, key=lambda s: targets[s] - sizes[s])
+        out[pick].extend(comps[cid])
+        sizes[pick] += len(comps[cid])
+    return {k: sorted(v) for k, v in out.items()}

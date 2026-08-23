@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from ..data.dataset import PDPDataset, SampleSpec, TargetEncoder
-from ..data.manifest import build_manifest, summarize
+from ..data.manifest import split_groups
 from ..datagen.degrade import DegradeConfig
 from ..datagen.negatives import make_negative
 from ..datagen.render import make_sample
@@ -55,6 +55,8 @@ def load_real_specs(label_paths, root: Path, hard: bool = False,
                 centers=np.asarray(rec.centers()),
                 weight=weight,
                 group=f"{rec.code_id}|{rec.session}",
+                code_id=rec.code_id or rec.payload_sha1,
+                session=rec.session,
             ))
     return specs
 
@@ -124,20 +126,41 @@ def main(argv: list[str] | None = None) -> int:
         print("error: empty corpus")
         return 2
 
-    # Split by group where groups exist (real captures); synthetic and
-    # negatives are generated fresh per draw and cannot leak.
-    rng = np.random.default_rng(args.seed)
-    idx = rng.permutation(len(specs))
-    n_val = int(args.val_frac * len(specs))
-    n_test = int(args.test_frac * len(specs))
-    val_idx = set(idx[:n_val].tolist())
-    test_idx = set(idx[n_val:n_val + n_test].tolist())
+    # Real captures are split by code/session component -- consecutive frames
+    # of one code are near-duplicates and a random split reports a validation
+    # number roughly ten points optimistic.  Synthetic and negative samples are
+    # generated fresh on every draw, so they cannot leak and are split at
+    # random.
+    real_idx = [i for i, s in enumerate(specs) if s.kind == "real"]
+    gen_idx = [i for i, s in enumerate(specs) if s.kind != "real"]
 
-    real_groups = {s.group for s in specs if s.kind == "real"}
-    if real_groups:
-        print("\nNOTE: real captures present -- splitting them by code/session "
-              "component.\n      Run pdp.data.manifest on the label files to "
-              "audit the split before trusting val.")
+    val_idx: set[int] = set()
+    test_idx: set[int] = set()
+
+    if real_idx:
+        pairs = [(specs[i].code_id, specs[i].session) for i in real_idx]
+        groups = split_groups(pairs, args.val_frac, args.test_frac, args.seed)
+        val_idx |= {real_idx[j] for j in groups["val"]}
+        test_idx |= {real_idx[j] for j in groups["test"]}
+        n_comp = len(groups["val"]) + len(groups["test"])
+        if n_comp == 0:
+            print("\nWARNING: the real corpus has fewer than 3 independent "
+                  "code/session components,\n         so it cannot be split "
+                  "without leakage and is being used entirely for training.\n"
+                  "         Validation numbers below reflect generated data "
+                  "only.  Capture more\n         sessions, or shoot distinct "
+                  "physical codes per session.")
+        else:
+            print(f"\nreal corpus split by code/session component: "
+                  f"{len(real_idx) - n_comp} train / {len(groups['val'])} val "
+                  f"/ {len(groups['test'])} test")
+
+    rng = np.random.default_rng(args.seed)
+    perm = rng.permutation(len(gen_idx))
+    n_val = int(args.val_frac * len(gen_idx))
+    n_test = int(args.test_frac * len(gen_idx))
+    val_idx |= {gen_idx[j] for j in perm[:n_val].tolist()}
+    test_idx |= {gen_idx[j] for j in perm[n_val:n_val + n_test].tolist()}
 
     enc = TargetEncoder(sigma=args.sigma)
     common = dict(encoder=enc, degrade_cfg=DegradeConfig(),

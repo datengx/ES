@@ -85,6 +85,8 @@ class SampleSpec:
     centers: np.ndarray | None = None     # (3,2) fallback if no homography
     weight: float = 1.0
     group: str = ""
+    code_id: str = ""               # split hygiene; empty for generated data
+    session: str = ""
 
 
 class PDPDataset:

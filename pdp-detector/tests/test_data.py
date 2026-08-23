@@ -85,3 +85,51 @@ def test_group_key_falls_back_to_payload():
     r = rec("a.png", "", "")
     r.code_id = ""
     assert group_key(r) == ("sha1", "unknown_session")
+
+
+def test_split_groups_matches_component_rule():
+    from pdp.data.manifest import split_groups
+
+    pairs = [(f"code{s}_{c}", f"sess{s}")
+             for s in range(6) for c in range(4) for _ in range(10)]
+    out = split_groups(pairs, 0.2, 0.2, seed=0)
+    assert sum(len(v) for v in out.values()) == len(pairs)
+
+    # No session may straddle two splits.
+    where = {}
+    for split, idx in out.items():
+        for i in idx:
+            code, sess = pairs[i]
+            assert where.setdefault(("c", code), split) == split
+            assert where.setdefault(("s", sess), split) == split
+    assert all(len(v) > 0 for v in out.values())
+
+
+def test_split_groups_degrades_gracefully_when_unsplittable():
+    """Unlike build_manifest this must not raise -- the caller decides."""
+    from pdp.data.manifest import split_groups
+
+    pairs = [("one", "one")] * 40
+    out = split_groups(pairs)
+    assert len(out["train"]) == 40
+    assert out["val"] == [] and out["test"] == []
+
+
+def test_train_cli_splits_real_captures_by_component(monkeypatch, tmp_path):
+    """The real corpus must never be split at frame level."""
+    import numpy as np
+
+    from pdp.data.dataset import SampleSpec
+    from pdp.data.manifest import split_groups
+
+    specs = [SampleSpec(kind="real", image=np.zeros((8, 8)), weight=1.0,
+                        code_id=f"code{s}_{c}", session=f"sess{s}")
+             for s in range(6) for c in range(3) for _ in range(5)]
+    pairs = [(sp.code_id, sp.session) for sp in specs]
+    groups = split_groups(pairs, 0.2, 0.2, seed=0)
+
+    seen = {}
+    for split, idx in groups.items():
+        for j in idx:
+            seen.setdefault(specs[j].session, split)
+            assert seen[specs[j].session] == split

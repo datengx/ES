@@ -80,13 +80,17 @@ def evaluate(model: PDPNet, loader, device: str, stride: int = 4,
                 if np.min(np.abs(pred - g[None, :]).max(axis=1)) <= stride:
                     peak_hits += 1
 
-    d = np.array(dists) if dists else np.array([np.nan])
+    # An untrained model matches nothing, which is expected on the first
+    # epochs rather than an error; report NaN for the distance stats without
+    # emitting numpy's all-NaN-slice warnings into the training log.
+    d = np.asarray(dists, dtype=np.float64)
+    nan = float("nan")
     return {
         f"recall@{tol_px:g}px": hits / max(1, tot),
         "cell_recall": peak_hits / max(1, peak_tot),
-        "rmse_px": float(np.sqrt(np.nanmean(d ** 2))),
-        "p50_px": float(np.nanpercentile(d, 50)),
-        "p90_px": float(np.nanpercentile(d, 90)),
+        "rmse_px": float(np.sqrt((d ** 2).mean())) if d.size else nan,
+        "p50_px": float(np.percentile(d, 50)) if d.size else nan,
+        "p90_px": float(np.percentile(d, 90)) if d.size else nan,
         "n_gt": tot,
     }
 
