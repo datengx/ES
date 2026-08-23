@@ -133,3 +133,36 @@ def test_train_cli_splits_real_captures_by_component(monkeypatch, tmp_path):
         for j in idx:
             seen.setdefault(specs[j].session, split)
             assert seen[specs[j].session] == split
+
+
+def test_weighted_sampling_respects_weights():
+    """Oversampling the real-hard set is a load-bearing knob, not decoration."""
+    from pdp.data.dataset import PDPDataset, SampleSpec, TargetEncoder
+
+    specs = [SampleSpec(kind="negative", image=np.zeros((120, 120)),
+                        weight=w, group=f"g{i}")
+             for i, w in enumerate([1.0, 1.0, 10.0])]
+    ds = PDPDataset(specs, TargetEncoder(), augment=False, seed=0)
+    rng = np.random.default_rng(0)
+    # Index by identity: SampleSpec holds numpy arrays, so list.index() would
+    # compare them elementwise and raise on the ambiguous truth value.
+    pos = {id(s): i for i, s in enumerate(specs)}
+    counts = [0, 0, 0]
+    for _ in range(6000):
+        counts[pos[id(ds._pick(rng))]] += 1
+    frac = counts[2] / sum(counts)
+    assert 0.75 < frac < 0.92, f"heavy sample drawn {frac:.2%} of the time"
+
+
+def test_unweighted_sampling_is_uniform():
+    from pdp.data.dataset import PDPDataset, SampleSpec, TargetEncoder
+
+    specs = [SampleSpec(kind="negative", image=np.zeros((120, 120)), weight=1.0)
+             for _ in range(5)]
+    ds = PDPDataset(specs, TargetEncoder(), augment=False, seed=0)
+    rng = np.random.default_rng(1)
+    pos = {id(s): i for i, s in enumerate(specs)}
+    counts = [0] * 5
+    for _ in range(5000):
+        counts[pos[id(ds._pick(rng))]] += 1
+    assert min(counts) > 800 and max(counts) < 1200

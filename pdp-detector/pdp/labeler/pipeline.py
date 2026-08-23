@@ -198,11 +198,20 @@ def label_image(img: np.ndarray, cfg: LabelConfig | None = None,
 
     results = [label_detection(gray, d, cfg, image_path) for d in dets]
 
-    if cfg.require_agreement and len(backends) > 1:
+    if cfg.require_agreement:
+        if len(backends) < 2:
+            raise RuntimeError(
+                "require_agreement needs at least two working backends; only "
+                f"{[b.name for b in backends]} is available.  Silently "
+                "skipping the check would label the corpus as high-purity "
+                "when nothing corroborated it."
+            )
+        # Collect from every backend: the detections in `results` may have come
+        # from a fallback rather than `primary`, and `_check_agreement` skips
+        # whichever backend actually produced each record by name.
         others: list[Detection] = []
         for b in backends:
-            if b is not primary or not results:
-                others.extend(b.detect(gray))
+            others.extend(b.detect(gray))
         results = [_check_agreement(gray, r, others, cfg) for r in results]
 
     return results

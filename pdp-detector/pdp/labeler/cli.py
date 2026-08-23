@@ -100,6 +100,10 @@ def main(argv: list[str] | None = None) -> int:
     if not backends:
         print(f"error: no decoder backend available from {cfg.backends}", file=sys.stderr)
         return 2
+    if cfg.require_agreement and len(backends) < 2:
+        print(f"error: --require-agreement needs two working backends, but only "
+              f"{[b.name for b in backends]} is available", file=sys.stderr)
+        return 2
     if not args.quiet:
         print(f"backends: {', '.join(b.name for b in backends)}", file=sys.stderr)
 

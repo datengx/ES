@@ -115,8 +115,13 @@ class PDPDataset:
         self.augment_cfg = augment_cfg
         self.epoch_len = epoch_len or len(self.specs)
 
+        # Precompute a cumulative distribution once.  `rng.choice(n, p=...)`
+        # rebuilds the CDF on every call, which is O(n) per sample -- and the
+        # plan calls for a 50-100k synthetic corpus, so that cost lands on
+        # every item the dataloader produces.
         w = np.array([max(0.0, s.weight) for s in self.specs], dtype=np.float64)
-        self._probs = w / w.sum() if w.sum() > 0 else None
+        total = w.sum()
+        self._cdf = np.cumsum(w) / total if total > 0 else None
 
     def __len__(self) -> int:
         return self.epoch_len
@@ -129,9 +134,10 @@ class PDPDataset:
         return np.random.default_rng((self.seed * 1_000_003 + idx) & 0xFFFFFFFF)
 
     def _pick(self, rng: np.random.Generator) -> SampleSpec:
-        if self._probs is None:
+        if self._cdf is None:
             return self.specs[int(rng.integers(0, len(self.specs)))]
-        return self.specs[int(rng.choice(len(self.specs), p=self._probs))]
+        i = int(np.searchsorted(self._cdf, rng.random(), side="right"))
+        return self.specs[min(i, len(self.specs) - 1)]
 
     def build(self, idx: int) -> tuple[np.ndarray, np.ndarray]:
         """Return (image (H,W) float, centers (K,2)) after augmentation."""

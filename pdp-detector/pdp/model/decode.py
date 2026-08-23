@@ -17,9 +17,10 @@ def nms(heat: torch.Tensor, kernel: int = 3) -> torch.Tensor:
     """Suppress every cell that is not a local max in its `kernel` window."""
     pad = (kernel - 1) // 2
     keep = F.max_pool2d(heat, kernel, stride=1, padding=pad)
-    # `>=` rather than `==` on the pooled value: exact float equality is what
-    # you want here (the max *is* one of the inputs), but ties inside a flat
-    # plateau would otherwise all survive.
+    # Exact float equality is correct here: the pooled maximum *is* one of the
+    # inputs, so no tolerance is needed.  A flat plateau keeps every cell on
+    # it, which top-k then resolves -- that is the intended behaviour, since
+    # suppressing a plateau arbitrarily would bias the peak off centre.
     return heat * (keep == heat).float()
 
 

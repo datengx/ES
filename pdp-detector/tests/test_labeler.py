@@ -113,3 +113,25 @@ def test_otsu_on_bimodal_data():
     v = np.concatenate([np.full(500, 0.1), np.full(500, 0.9)])
     assert 0.2 < otsu_threshold(v) < 0.8
     assert otsu_threshold(np.full(100, 0.5)) == pytest.approx(0.5)
+
+
+def test_require_agreement_refuses_to_run_with_one_backend():
+    """Silently skipping the check would mislabel a corpus as high-purity."""
+    from pdp.labeler.backends import ZXingBackend
+
+    img, _, _ = render("AGREEMENT-abcdef", 8)
+    cfg = LabelConfig(require_agreement=True)
+    with pytest.raises(RuntimeError, match="two working backends"):
+        label_image(img, cfg, backends=[ZXingBackend()])
+
+
+def test_agreement_between_two_backends_marks_the_record():
+    from pdp.labeler.backends import OpenCVBackend, ZXingBackend
+
+    img, gt, _ = render("AGREEMENT-CHECK-0123456789", 8)
+    cfg = LabelConfig(require_agreement=True, agreement_px=0.5)
+    res = label_image(img, cfg, backends=[ZXingBackend(), OpenCVBackend()])[0]
+    assert res.record is not None, res.reason
+    assert res.record.extra.get("agreed_with")
+    d = np.linalg.norm(np.asarray(res.record.centers()) - gt, axis=1)
+    assert d.max() < 0.15
