@@ -71,10 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-residual-modules", type=float, default=0.35,
                     help="structural gate: capstone self-consistency, in modules")
     ap.add_argument("--max-residual-px", type=float, default=0.30,
-                    help="label-noise gate in FINAL pixels, applied after "
-                         "--downscale.  The plan's budget is ~0.3 px; above "
-                         "that, label noise caps what the offset head can "
-                         "learn.  0 disables.")
+                    help="label-noise gate in FINAL pixels.  Only applied when "
+                         "--downscale is given, i.e. when the record is "
+                         "actually in production space; at capture resolution "
+                         "an absolute pixel budget is meaningless (0.5 px at a "
+                         "20 px module is excellent).  0 disables.")
     ap.add_argument("--min-orient-score", type=float, default=0.10)
     ap.add_argument("--refine-iters", type=int, default=2)
     ap.add_argument("--downscale", default="", metavar="WxH",
@@ -143,12 +144,13 @@ def main(argv: list[str] | None = None) -> int:
             if size is not None:
                 rec = downscale_record(rec, *size)
             # The module-space gate above measures capstone quality
-            # independently of resolution.  This one is the budget that
-            # actually matters: residual expressed in the pixels the model
-            # will be trained in.  They are different questions -- 0.35
-            # modules is 0.5 px at a 1.5 px module and 2.8 px at an 8 px
-            # module -- so both are checked.
-            if args.max_residual_px > 0 and rec.max_residual() > args.max_residual_px:
+            # independently of resolution.  This one is the label-noise budget
+            # in the pixels the model is actually trained in -- so it only
+            # means anything once the record has been transported to
+            # production space.  Applied at capture resolution it rejects
+            # excellent labels: 0.5 px at a 20 px module is 0.025 modules.
+            if (size is not None and args.max_residual_px > 0
+                    and rec.max_residual() > args.max_residual_px):
                 reasons["residual_px"] += 1
                 continue
             records.append(rec)
