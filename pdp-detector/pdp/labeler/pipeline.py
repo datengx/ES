@@ -51,6 +51,13 @@ class LabelConfig:
     min_orient_score: float = DEFAULT_MIN_ORIENT_SCORE
     refine_iters: int = 2
     supersample: int = 2
+    # Fixed-point convergence tolerance, in pixels.  The default is
+    # precision-first on purpose: labelling is an offline, embarrassingly
+    # parallel stage, and label noise caps everything downstream, so it is the
+    # wrong place to trade accuracy for wall clock.  Measured on real photos,
+    # loosening to 1e-2 is ~1.7x faster and moves centres by up to 0.021 px --
+    # 7% of the 0.3 px budget for a stage that is not the bottleneck.
+    refine_tol: float = 1e-3
     backends: tuple[str, ...] = ("zxingcpp", "opencv", "quirc")
     # Cross-backend agreement: keep a record only if a second backend
     # independently lands within this many pixels on every capstone.
@@ -79,7 +86,7 @@ def to_gray01(img: np.ndarray) -> np.ndarray:
 
 
 def _refine_all(gray: np.ndarray, h: np.ndarray, version: int,
-                iters: int, supersample: int
+                iters: int, supersample: int, tol: float = 1e-3
                 ) -> tuple[np.ndarray, list[np.ndarray], list[float], list[float]]:
     """Refine the three capstones, re-fitting the homography between rounds.
 
@@ -101,7 +108,8 @@ def _refine_all(gray: np.ndarray, h: np.ndarray, version: int,
     for it in range(max(1, iters)):
         centers, residuals, shifts = [], [], []
         for m in mods:
-            c, res, shift = refine_capstone(gray, h, m, supersample=supersample)
+            c, res, shift = refine_capstone(gray, h, m, supersample=supersample,
+                                            tol=tol)
             centers.append(c)
             residuals.append(res)
             shifts.append(shift)
@@ -130,7 +138,7 @@ def label_detection(gray: np.ndarray, det: Detection, cfg: LabelConfig,
 
     h = homography_from_quad(quad, version)
     h, centers, residuals, shifts = _refine_all(
-        gray, h, version, cfg.refine_iters, cfg.supersample
+        gray, h, version, cfg.refine_iters, cfg.supersample, cfg.refine_tol
     )
 
     mod_px = module_px_size(h, version)

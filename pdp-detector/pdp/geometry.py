@@ -173,12 +173,17 @@ def _sample_bilinear(img: np.ndarray, pts: np.ndarray) -> np.ndarray:
 
 
 def _ring_means(gray: np.ndarray, h: np.ndarray, centre_mod: np.ndarray,
-                samples: int = 9) -> tuple[float, float, float]:
+                samples: int = 5) -> tuple[float, float, float]:
     """Mean image intensity over the three rings of a putative capstone.
 
     Sampling is done in module space (so it is scale/pose invariant) and
     pushed through the homography, which is what makes this a cheap but
     genuinely structural test rather than a pixel heuristic.
+
+    `samples` per module is deliberately low: this feeds a 4-way orientation
+    vote whose margin between right and wrong is large (a real capstone scores
+    ~+0.7, background ~0), so it needs far less resolution than the sub-pixel
+    refinement does.
     """
     lin = np.linspace(-3.5 + 0.5 / samples, 3.5 - 0.5 / samples, 7 * samples)
     gx, gy = np.meshgrid(lin, lin)

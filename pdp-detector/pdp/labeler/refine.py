@@ -93,12 +93,16 @@ def _soft_band(half: np.ndarray, lo: float, hi: float,
     return w_in * w_out
 
 
-def _band_centroid(h_inv: np.ndarray, centre_mod: np.ndarray,
-                   xs: np.ndarray, ys: np.ndarray, vals: np.ndarray,
-                   thr: float, lo: float, hi: float, ramp: float = 0.25,
-                   inside: np.ndarray | None = None
+def _band_centroid(half: np.ndarray, xs: np.ndarray, ys: np.ndarray,
+                   vals: np.ndarray, thr: float, lo: float, hi: float,
+                   ramp: float = 0.25, inside: np.ndarray | None = None
                    ) -> tuple[np.ndarray | None, float]:
     """Darkness-weighted centroid of one module-space annulus, in image space.
+
+    `half` is each sample's max-norm distance from the capstone centre in
+    module units, computed once by the caller and shared between the two
+    bands -- warping the same point set through the homography twice per
+    iteration was the single largest cost in the labeler.
 
     `inside` marks samples that fall within the real image.  Samples outside it
     are edge-clamped by the bilinear sampler, which *fabricates* a plausible
@@ -106,9 +110,6 @@ def _band_centroid(h_inv: np.ndarray, centre_mod: np.ndarray,
     to reject capstones whose block runs off the frame rather than quietly
     accepting a centroid pulled toward the visible side.
     """
-    pts = np.stack([xs, ys], axis=-1)
-    mod = apply_h(h_inv, pts) - centre_mod
-    half = np.maximum(np.abs(mod[:, 0]), np.abs(mod[:, 1]))
     band = _soft_band(half, lo, hi, ramp)
     if band.sum() < 4.0:
         return None, 1.0
@@ -136,7 +137,8 @@ def _translate(h: np.ndarray, delta: np.ndarray) -> np.ndarray:
 
 def refine_capstone(gray: np.ndarray, h: np.ndarray, centre_mod: np.ndarray,
                     supersample: int = 2, max_iters: int = 8,
-                    tol: float = 1e-3, max_outside: float = 0.01
+                    tol: float = 1e-3, max_outside: float = 0.01,
+                    samples_per_module: float = 12.0
                     ) -> tuple[np.ndarray, float, float]:
     """Refine one capstone centre by fixed-point iteration.
 
@@ -147,6 +149,11 @@ def refine_capstone(gray: np.ndarray, h: np.ndarray, centre_mod: np.ndarray,
     centre_mod : capstone centre in module coordinates, e.g. (3.5, 3.5).
     supersample : image-grid oversampling factor; 2 costs little and
         measurably steadies the centroid when a module is only 2-3 px.
+    samples_per_module : caps sampling density for large modules.  A fixed
+        image-space supersampling factor makes the sample count grow with the
+        square of the module size, so a 20 px module costs ~44x what a 3 px
+        one does for no extra information -- the ring is already resolved.
+        Density is what matters, not raw count, so it is fixed per module.
 
     A single centroid pass is a *contraction*, not a solve: the annulus mask is
     positioned by `h`, so an `h` that is 2 px off yields a mask 2 px off, and
@@ -198,20 +205,32 @@ def refine_capstone(gray: np.ndarray, h: np.ndarray, centre_mod: np.ndarray,
         if x1 < 0 or y1 < 0 or x0 > gray.shape[1] - 1 or y0 > gray.shape[0] - 1:
             return estimate, float("inf"), float(np.linalg.norm(estimate - nominal))
 
-        step = 1.0 / max(1, supersample)
+        # The sampled box spans 8 modules; hold the density per module fixed
+        # rather than per pixel, and never sample finer than the supersampled
+        # pixel grid would.
+        step_dense = 1.0 / max(1, supersample)
+        target = max(8.0, samples_per_module) * 8.0
+        step = max(step_dense,
+                   max(x1 - x0, y1 - y0) / max(1.0, target))
+
         gx = np.arange(x0, x1 + 1e-9, step)
         gy = np.arange(y0, y1 + 1e-9, step)
         mx, my = np.meshgrid(gx, gy)
         xs, ys = mx.ravel(), my.ravel()
 
-        vals = _sample_bilinear(gray, np.stack([xs, ys], axis=-1))
+        pts = np.stack([xs, ys], axis=-1)
+        vals = _sample_bilinear(gray, pts)
         thr = otsu_threshold(vals)
         inside = ((xs >= 0) & (xs <= gray.shape[1] - 1)
                   & (ys >= 0) & (ys <= gray.shape[0] - 1))
 
-        ring, out_frac = _band_centroid(h_inv, centre_mod, xs, ys, vals, thr,
+        # One warp, shared by both bands.
+        mod = apply_h(h_inv, pts) - centre_mod
+        half = np.maximum(np.abs(mod[:, 0]), np.abs(mod[:, 1]))
+
+        ring, out_frac = _band_centroid(half, xs, ys, vals, thr,
                                         *RING_OUTER_DARK, inside=inside)
-        inner, _ = _band_centroid(h_inv, centre_mod, xs, ys, vals, thr,
+        inner, _ = _band_centroid(half, xs, ys, vals, thr,
                                   *RING_INNER_DARK, inside=inside)
 
         if ring is None and inner is None:

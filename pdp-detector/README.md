@@ -58,15 +58,19 @@ better than the detector it backs up.
 
 **Dilation is free**, so #2 costs nothing to fix:
 
-| preset | dilations | MMAC | params | RF px | budget | RF target |
-|---|---|---|---|---|---|---|
-| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | ✗ | ✗ |
-| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | ✗ | ✓ |
-| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | ✓ | ✓ |
+| preset | dilations | MMAC | params | RF px | x86 ref ms | budget | RF target |
+|---|---|---|---|---|---|---|---|
+| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 10.1 | ✗ | ✗ |
+| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 12.4 | ✗ | ✓ |
+| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.3** | ✓ | ✓ |
 
-`spec` remains the default so nothing changes underneath you. **Train `rf120`
-first** — identical cost, correct receptive field — and fall back to `tiny` if
-the target benchmark says 43.7 MMAC in FP32 does not fit 5 ms.
+Dilation is free in FLOPs but **not** in wall clock: `spec` and `rf120` have
+identical MACs, yet rf120 measures 22% slower because a dilation-8 kernel
+reads rows 8 apart and loses the cache reuse adjacent output rows normally
+get. `spec` remains the default so nothing changes underneath you, but
+**`tiny` is the recommendation** — same 124 px field, half the MACs, half the
+measured time. See [docs/model_budget.md](docs/model_budget.md) for the A53
+projection.
 
 ## Read this first
 

@@ -242,6 +242,88 @@ def occlude(img: np.ndarray, rng: np.random.Generator, n: int,
     return out
 
 
+def scratch(img: np.ndarray, rng: np.random.Generator, n: int,
+            max_width_modules: float = 0.9, module_px: float = 3.0,
+            targets: np.ndarray | None = None, target_prob: float = 0.7,
+            soften: bool = True) -> np.ndarray:
+    """Scratch / scuff damage: thin curved strokes that cross the symbol.
+
+    Distinct from `occlude`, and the distinction is the whole point.  An
+    occlusion patch removes a *region*; a scratch removes a thin *line* that
+    can pass straight through a capstone's dark ring while leaving most of it
+    intact.  The decoder's Reed-Solomon stage shrugs that off -- error
+    correction is exactly what it is for -- so the frame still decodes and
+    still produces a label, but the ring's centroid has been pulled toward
+    whichever side kept its ink.
+
+    That combination is the dangerous one for Phase 1: a confident,
+    self-verified, *biased* label.  It is why the refinement cross-checks the
+    dark ring against the inner 3x3 square and gates on the disagreement,
+    rather than trusting a decode.
+
+    Scratches are bright by default (material removed, pale substrate showing)
+    but may be dark (marker, grease, embedded grit); `targets` biases them to
+    cross the capstones, which is where they do damage rather than where they
+    are most likely.
+    """
+    if n <= 0:
+        return img
+    import cv2
+
+    h, w = img.shape
+    out = np.asarray(img, dtype=np.float64).copy()
+    width_px = max(1.0, max_width_modules * max(1.0, module_px))
+
+    for _ in range(n):
+        if targets is not None and len(targets) and rng.random() < target_prob:
+            t = np.asarray(targets)[rng.integers(0, len(targets))]
+            # Aim the stroke *through* the capstone rather than at it: a
+            # scratch that stops on the centre is a dot, not a scratch.
+            ang = rng.uniform(0, np.pi)
+            length = rng.uniform(3.0, 9.0) * max(1.0, module_px)
+            d = np.array([np.cos(ang), np.sin(ang)]) * length / 2.0
+            jitter = rng.normal(0.0, 0.8 * max(1.0, module_px), size=2)
+            p0 = np.array(t, dtype=np.float64) + jitter - d
+            p1 = np.array(t, dtype=np.float64) + jitter + d
+        else:
+            p0 = np.array([rng.uniform(0, w - 1), rng.uniform(0, h - 1)])
+            ang = rng.uniform(0, 2 * np.pi)
+            length = rng.uniform(0.15, 0.8) * max(h, w)
+            p1 = p0 + np.array([np.cos(ang), np.sin(ang)]) * length
+
+        # A few control points with lateral wobble: real scratches are not
+        # straight, and a perfectly straight line is trivially separable from
+        # code structure in a way a real one is not.
+        k = int(rng.integers(3, 6))
+        ts = np.linspace(0.0, 1.0, k)
+        pts = p0[None, :] * (1 - ts[:, None]) + p1[None, :] * ts[:, None]
+        normal = p1 - p0
+        nrm = np.linalg.norm(normal)
+        if nrm > 1e-6:
+            normal = np.array([-normal[1], normal[0]]) / nrm
+            wobble = rng.normal(0.0, 0.6 * width_px, size=k)
+            wobble[0] = wobble[-1] = 0.0
+            pts = pts + normal[None, :] * wobble[:, None]
+
+        thickness = max(1, int(round(rng.uniform(0.35, 1.0) * width_px)))
+        mask = np.zeros((h, w), np.float32)
+        cv2.polylines(mask, [np.round(pts).astype(np.int32)], False, 1.0,
+                      thickness, cv2.LINE_AA)
+        if soften:
+            # Scratches have ragged, partially-transparent edges; a hard
+            # binary stroke reads as a drawn line and is far easier to
+            # discount than the real thing.
+            mask = cv2.GaussianBlur(mask, (0, 0), max(0.4, thickness * 0.25))
+
+        bright = rng.random() < 0.75
+        value = float(rng.uniform(0.80, 1.0) if bright else rng.uniform(0.0, 0.2))
+        alpha = float(rng.uniform(0.55, 1.0))
+        m = np.clip(mask.astype(np.float64) * alpha, 0.0, 1.0)
+        out = out * (1.0 - m) + value * m
+
+    return np.clip(out, 0.0, 1.0)
+
+
 def torn_edge(img: np.ndarray, rng: np.random.Generator, depth_frac: float,
               value: float = 1.0) -> np.ndarray:
     """A ragged tear eating in from one edge of the frame."""
@@ -294,6 +376,9 @@ class DegradeConfig:
     occlude_max: int = 2
     occlude_frac: float = 0.22
     tear_max: float = 0.18
+    scratch_max: int = 3
+    scratch_width_modules: float = 0.9
+    scratch_target_prob: float = 0.7
 
     # Probabilities that each effect fires at all, at full severity.
     p_defocus: float = 0.8
@@ -307,6 +392,7 @@ class DegradeConfig:
     p_morph: float = 0.25
     p_occlude: float = 0.15
     p_tear: float = 0.08
+    p_scratch: float = 0.20
 
     def at(self, severity: float) -> "DegradeConfig":
         """Scale magnitudes and firing probabilities to `severity` in [0,1]."""
@@ -324,6 +410,8 @@ class DegradeConfig:
             morph_max=self.morph_max * s,
             occlude_max=int(round(self.occlude_max * s)),
             tear_max=self.tear_max * s,
+            scratch_max=int(round(self.scratch_max * s)),
+            scratch_width_modules=self.scratch_width_modules * s,
             # Noise never switches off entirely -- a truly noiseless frame does
             # not exist, and training on one teaches a false contrast prior.
             full_well=self.full_well / max(1e-3, s * 0.9 + 0.1),
@@ -332,6 +420,7 @@ class DegradeConfig:
             p_contrast=self.p_contrast * s, p_quantize=self.p_quantize * s,
             p_gamma=self.p_gamma * s, p_morph=self.p_morph * s,
             p_occlude=self.p_occlude * s, p_tear=self.p_tear * s,
+            p_scratch=self.p_scratch * s,
         )
 
 
@@ -346,6 +435,10 @@ def degrade(img: np.ndarray, rng: np.random.Generator,
     # 1. On the object.
     if rng.random() < cfg.p_morph:
         out = module_morphology(out, rng.uniform(0, cfg.morph_max), rng, module_px)
+    if cfg.scratch_max > 0 and rng.random() < cfg.p_scratch:
+        out = scratch(out, rng, int(rng.integers(1, cfg.scratch_max + 1)),
+                      cfg.scratch_width_modules, module_px, pdp_centers,
+                      cfg.scratch_target_prob)
     if rng.random() < cfg.p_tear:
         out = torn_edge(out, rng, rng.uniform(0, cfg.tear_max))
     if cfg.occlude_max > 0 and rng.random() < cfg.p_occlude:

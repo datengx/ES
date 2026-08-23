@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "20 px module is excellent).  0 disables.")
     ap.add_argument("--min-orient-score", type=float, default=0.10)
     ap.add_argument("--refine-iters", type=int, default=2)
+    ap.add_argument("--refine-tol", type=float, default=1e-3,
+                    help="fixed-point convergence tolerance in px.  Loosening "
+                         "to 1e-2 is ~1.7x faster and moves centres by up to "
+                         "0.021 px; the default is precision-first because "
+                         "labelling is offline and parallel.")
     ap.add_argument("--downscale", default="", metavar="WxH",
                     help="also transport labels to this production size")
     ap.add_argument("--rejects", type=Path, default=None,
@@ -93,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         max_residual_modules=args.max_residual_modules,
         min_orient_score=args.min_orient_score,
         refine_iters=args.refine_iters,
+        refine_tol=args.refine_tol,
         backends=tuple(b.strip() for b in args.backends.split(",") if b.strip()),
         require_agreement=args.require_agreement,
         agreement_px=args.agreement_px,
