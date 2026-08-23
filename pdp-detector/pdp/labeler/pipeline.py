@@ -245,15 +245,23 @@ def downscale_record(rec: LabelRecord, out_w: int, out_h: int) -> LabelRecord:
     similarity transform, so centres, corners and the homography all carry
     over exactly -- there is no resampling of the labels themselves.
     """
+    from ..data.io import scale_matrix
+
     sx = out_w / float(rec.src_w)
     sy = out_h / float(rec.src_h)
-    s = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]])
+    # Pixel-centre convention: x -> (x + 0.5) * s - 0.5, matching cv2.resize.
+    # Plain `x * s` is off by 0.5 * (s - 1) -- 0.39 px for a 4.4x downscale,
+    # which is more than the entire label-noise budget.
+    s = scale_matrix(rec.src_w, rec.src_h, out_w, out_h)
+
+    def _pt(p):
+        return [(p[0] + 0.5) * sx - 0.5, (p[1] + 0.5) * sy - 0.5]
 
     caps = [
         Capstone(
             role=c.role,
-            center=[c.center[0] * sx, c.center[1] * sy],
-            corners=[[p[0] * sx, p[1] * sy] for p in c.corners],
+            center=_pt(c.center),
+            corners=[_pt(p) for p in c.corners],
             # Residuals are distances: scale by the geometric mean so the
             # number stays comparable when sx != sy.
             refine_residual=c.refine_residual * float(np.sqrt(sx * sy)),

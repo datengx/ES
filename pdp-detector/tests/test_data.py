@@ -166,3 +166,73 @@ def test_unweighted_sampling_is_uniform():
     for _ in range(5000):
         counts[pos[id(ds._pick(rng))]] += 1
     assert min(counts) > 800 and max(counts) < 1200
+
+
+def test_scale_matrix_matches_cv2_resize():
+    """Pin the convention against cv2 itself, with a sub-pixel step edge."""
+    import cv2
+
+    from pdp.data.io import apply_matrix, scale_matrix
+
+    def crossing(row):
+        row = row.astype(np.float64)
+        t = 0.5 * (row.max() + row.min())
+        for i in range(len(row) - 1):
+            if (row[i] - t) * (row[i + 1] - t) < 0:
+                return i + (row[i] - t) / (row[i] - row[i + 1])
+        return np.nan
+
+    for src, dst, edge in ((528, 120, 264.0), (400, 120, 100.0), (480, 160, 64.0)):
+        img = np.full((src, src), 255, np.uint8)
+        img[:, int(edge):] = 0
+        small = cv2.resize(img, (dst, dst), interpolation=cv2.INTER_AREA)
+        measured = crossing(small[dst // 2])
+        # The step sits at edge-coordinate `edge`, i.e. index `edge - 0.5`.
+        m = scale_matrix(src, src, dst, dst)
+        predicted = apply_matrix(m, [[edge - 0.5, 0.0]])[0, 0]
+        assert abs(measured - predicted) < 0.12, (
+            f"{src}->{dst}: measured {measured:.4f} vs predicted {predicted:.4f}")
+        # And the naive form must be measurably wrong, so this test has teeth.
+        naive = (edge - 0.5) * dst / src
+        assert abs(measured - naive) > 0.25
+
+
+def test_downscale_record_uses_the_pixel_centre_convention():
+    from pdp.data.io import apply_matrix, scale_matrix
+    from pdp.labeler.pipeline import downscale_record
+
+    r = rec("a.png", "c", "s", version=3)
+    r.src_w = r.src_h = 528
+    r.capstones[0].center = [119.5, 119.5]
+    r.capstones[1].center = [407.5, 119.5]
+    r.capstones[2].center = [119.5, 407.5]
+
+    out = downscale_record(r, 120, 120)
+    m = scale_matrix(528, 528, 120, 120)
+    expect = apply_matrix(m, np.array(r.centers()))
+    assert np.allclose(np.asarray(out.centers()), expect, atol=1e-9)
+
+    # The naive form differs by more than the 0.3 px label-noise budget.
+    naive = np.asarray(r.centers()) * (120 / 528)
+    assert np.abs(expect - naive).max() > 0.3
+
+
+def test_record_geometry_survives_a_downscale_roundtrip():
+    """Centres and homography must stay consistent with each other."""
+    from pdp.geometry import apply_h, pdp_centers_module
+    from pdp.labeler.pipeline import downscale_record
+
+    r = rec("a.png", "c", "s", version=2)
+    r.src_w = r.src_h = 480
+    from pdp.geometry import homography_from_quad, code_quad_module
+
+    quad = code_quad_module(2) * 16.0 + 64.0
+    h = homography_from_quad(quad, 2)
+    r.homography = h.tolist()
+    centres = apply_h(h, pdp_centers_module(2))
+    for cap, c in zip(r.capstones, centres):
+        cap.center = [float(c[0]), float(c[1])]
+
+    out = downscale_record(r, 120, 120)
+    from_h = apply_h(np.asarray(out.homography), pdp_centers_module(2))
+    assert np.allclose(from_h, np.asarray(out.centers()), atol=1e-6)

@@ -28,6 +28,7 @@ this repository**, with the check that establishes it:
 | C runtime vs PyTorch, 3 presets | **3.1e-06** max absolute | `test_c_runtime_matches_pytorch` |
 | Split leakage detection | union-find over code/session components | `tests/test_data.py` |
 | End-to-end decode from predicted centres | **97.5%** with exact centres at 120x120 | `tests/test_decode_rate.py` |
+| Coordinate convention vs `cv2.resize` | agrees to **<0.12 px**; naive scaling off by >0.25 px | `test_scale_matrix_matches_cv2_resize` |
 | End-to-end training convergence | cell recall 0.005 → 0.95 | see [Training](#5-training) |
 
 83 tests, all passing. The C runtime builds warning-clean under
@@ -278,6 +279,20 @@ pixel centres, matching OpenCV's warp convention and PyTorch
 `align_corners=True`. Getting this wrong costs a uniform 0.5 px in each axis —
 a third of the entire precision budget — and it is invisible unless you test
 against constructed ground truth.
+
+Rescaling under that convention is `x -> (x + 0.5) * s - 0.5`, **not** `x * s`;
+the two differ by `0.5 * (s - 1)`, which for a 4.4x downscale is 0.39 px — more
+than the whole label-noise budget the refinement stage exists to protect.
+`pdp/data/io.py` holds the one implementation, pinned directly against
+`cv2.resize` with a sub-pixel step edge.
+
+**A record's geometry lives in its own `src_w x src_h` space, and nothing
+else.** Any consumer loading the image at a different size must transform one
+to match the other. This is the kind of mistake that never raises: a record
+written with `--downscale 120x120` already holds 120 px coordinates even when
+the file on disk is 1280x960, so rescaling by the *file's* dimensions shrinks
+correct labels by a further 9x and every metric downstream still computes, on
+nonsense.
 
 **Refinement is a fixed-point iteration, not a single centroid pass.** The
 annulus mask is positioned by the homography, so a homography 2 px off yields

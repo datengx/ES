@@ -39,20 +39,30 @@ def synth_factory(rng, out_w, out_h, version_range=(1, 10),
 
 def load_real_specs(label_paths, root: Path, hard: bool = False,
                     weight: float = 1.0) -> list[SampleSpec]:
-    import cv2
+    """Load real captures at native resolution, lifting labels to match.
+
+    The image is kept at its own resolution rather than squashed into the
+    record's space: re-warp augmentation resamples from it, so every pixel the
+    optics resolved is worth keeping.  That makes lifting the record's
+    homography to the file's coordinates mandatory -- pairing a 1280x960 image
+    with a homography written in 120x120 space produces warps that are wrong
+    by the full scale factor, silently.
+    """
+    from ..data.io import load_record_native
 
     specs: list[SampleSpec] = []
     for lp in label_paths:
         for rec in read_jsonl(lp):
-            img = cv2.imread(str(root / rec.image), cv2.IMREAD_GRAYSCALE)
-            if img is None:
+            got = load_record_native(root, rec)
+            if got is None:
                 continue
+            img, homography, centers = got
             specs.append(SampleSpec(
                 kind="real",
-                image=img.astype(np.float64) / 255.0,
-                homography=np.asarray(rec.homography),
+                image=img,
+                homography=homography,
                 version=rec.version,
-                centers=np.asarray(rec.centers()),
+                centers=centers,
                 weight=weight,
                 group=f"{rec.code_id}|{rec.session}",
                 code_id=rec.code_id or rec.payload_sha1,

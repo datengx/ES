@@ -100,13 +100,42 @@ def test_decode_gate_rejects_undecodable_frames():
 
 
 def test_downscale_record_is_exact():
+    """Transport uses the pixel-centre convention, not a naive x*s."""
+    from pdp.data.io import apply_matrix, scale_matrix
+
     img, gt, _ = render("DOWNSCALE-abcdef", 12)
     rec = label_image(img, LabelConfig())[0].record
     assert rec is not None
     small = downscale_record(rec, rec.src_w // 4, rec.src_h // 4)
-    expect = np.asarray(rec.centers()) * 0.25
+
+    m = scale_matrix(rec.src_w, rec.src_h, rec.src_w // 4, rec.src_h // 4)
+    expect = apply_matrix(m, np.asarray(rec.centers()))
     assert np.allclose(np.asarray(small.centers()), expect, atol=1e-9)
     assert small.module_px == pytest.approx(rec.module_px * 0.25)
+
+    # Naive scaling would be off by 0.5*(s-1) = 0.375 px here, which alone
+    # exceeds the 0.3 px label-noise budget.
+    naive = np.asarray(rec.centers()) * 0.25
+    assert np.abs(expect - naive).max() > 0.3
+
+
+def test_downscaled_record_matches_an_independent_label():
+    """Transported labels must agree with labelling the resized image."""
+    import cv2
+
+    img, _, _ = render("DOWNSCALE-CROSSCHECK-0123456789", 16)
+    rec = label_image(img, LabelConfig())[0].record
+    assert rec is not None
+
+    out = img.shape[0] // 4
+    small_img = cv2.resize(img, (out, out), interpolation=cv2.INTER_AREA)
+    direct = label_image(small_img, LabelConfig())[0].record
+    if direct is None:
+        pytest.skip("resized image did not decode")
+
+    transported = np.asarray(downscale_record(rec, out, out).centers())
+    d = np.linalg.norm(transported - np.asarray(direct.centers()), axis=1)
+    assert d.max() < 0.35, f"transported vs independent: {d.max():.3f} px"
 
 
 def test_otsu_on_bimodal_data():

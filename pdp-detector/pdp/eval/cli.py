@@ -51,21 +51,24 @@ def predict(model, images: list[np.ndarray], batch: int = 64
 
 def load_corpus(labels: list[Path], root: Path, size: tuple[int, int]
                 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    import cv2
+    """Load frames at the model's input size with centres moved to match.
 
-    from ..datagen.augment import resize_with_labels
+    The scale that matters is from the *record's* space to `size`, not from
+    the file's.  A record written with `--downscale 120x120` already holds
+    120 px coordinates even when the file on disk is 1280x960, so rescaling by
+    the file's dimensions would shrink correct labels by a further 9x -- and
+    every metric downstream would still compute, on nonsense.
+    """
+    from ..data.io import load_record_at
 
     imgs, gts = [], []
     for lp in labels:
         for rec in read_jsonl(lp):
-            img = cv2.imread(str(root / rec.image), cv2.IMREAD_GRAYSCALE)
-            if img is None:
+            got = load_record_at(root, rec, size)
+            if got is None:
                 continue
-            g = np.asarray(rec.centers(), dtype=np.float64)
-            f = img.astype(np.float64) / 255.0
-            if (img.shape[1], img.shape[0]) != size:
-                f, g = resize_with_labels(f, g, *size)
-            imgs.append(f)
+            img, g = got
+            imgs.append(img)
             gts.append(g)
     return imgs, gts
 
