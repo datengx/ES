@@ -1,0 +1,181 @@
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from pdp.data.dataset import TargetEncoder  # noqa: E402
+from pdp.model.decode import decode_numpy, nms, order_roles  # noqa: E402
+from pdp.model.loss import PDPLoss, focal_loss, offset_loss  # noqa: E402
+from pdp.model.macs import analyze  # noqa: E402
+from pdp.model.pdpnet import HEAD_BIAS_INIT, PDPNetConfig, PRESETS, build  # noqa: E402
+
+
+@pytest.mark.parametrize("preset", sorted(PRESETS))
+def test_shapes_and_param_count(preset):
+    m = build(preset).eval()
+    y = m(torch.zeros(2, 1, 120, 120))
+    assert y.shape == (2, 3, 30, 30)
+    cost = analyze(m.cfg)
+    deployed = sum(p.numel() for n, p in m.named_parameters()
+                   if "body" not in n or "0.weight" in n.replace("body.", ""))
+    # Analytic count must match the conv+head weights the exporter writes.
+    conv = sum(mm.weight.numel() for mm in m.modules()
+               if isinstance(mm, torch.nn.Conv2d))
+    conv += m.head.bias.numel()
+    assert cost.total_params == conv
+    assert deployed > 0
+
+
+def test_head_bias_prevents_background_collapse():
+    m = build("spec")
+    assert m.head.bias[0].item() == pytest.approx(HEAD_BIAS_INIT)
+    p = torch.sigmoid(m.head.bias[0]).item()
+    assert 0.05 < p < 0.2, "initial heatmap prior should be low, not 0.5"
+    assert m.head.bias[1].item() == 0.0 and m.head.bias[2].item() == 0.0
+
+
+def test_pixel_unshuffle_is_free_and_lossless():
+    cost = analyze(PDPNetConfig())
+    # The 4x reduction contributes no layer and therefore no MACs.
+    assert all(l.h == 30 and l.w == 30 for l in cost.layers)
+    x = torch.randn(1, 1, 120, 120)
+    y = torch.nn.functional.pixel_unshuffle(x, 4)
+    assert y.shape == (1, 16, 30, 30)
+    assert torch.equal(torch.nn.functional.pixel_shuffle(y, 4), x)
+
+
+def test_dilation_is_free_but_changes_receptive_field():
+    spec = analyze(PDPNetConfig(**PRESETS["spec"]))
+    rf120 = analyze(PDPNetConfig(**PRESETS["rf120"]))
+    assert spec.total_macs == rf120.total_macs
+    assert spec.total_params == rf120.total_params
+    assert rf120.rf_input_px > spec.rf_input_px
+    assert rf120.rf_input_px >= 120, "rf120 preset must cover the frame"
+
+
+def test_tiny_preset_meets_the_stated_budget():
+    c = analyze(PDPNetConfig(**PRESETS["tiny"]))
+    assert c.total_macs / 1e6 <= 25.0
+    assert c.total_flops / 1e6 <= 50.0
+    assert c.rf_input_px >= 120
+
+
+def test_spec_preset_costs_what_it_costs():
+    """Guard the two numbers that differ from the plan's prose."""
+    c = analyze(PDPNetConfig(**PRESETS["spec"]))
+    assert c.total_macs == 43_675_200
+    assert c.rf_input_px == 60
+
+
+def test_encode_decode_roundtrip_is_exact():
+    enc = TargetEncoder()
+    rng = np.random.default_rng(0)
+    worst = 0.0
+    n = 0
+    for _ in range(400):
+        c = rng.uniform(8, 111, size=(3, 2))
+        if min(np.linalg.norm(c[i] - c[j])
+               for i in range(3) for j in range(i + 1, 3)) < 24:
+            continue
+        n += 1
+        hm, off, _ = enc.encode(c)
+        p = np.clip(hm, 1e-6, 1 - 1e-6)
+        out = np.concatenate([np.log(p / (1 - p)), off], 0)
+        pts, _ = decode_numpy(out, 3, 4)
+        got = np.array(sorted(pts.tolist()))
+        exp = np.array(sorted(c.tolist()))
+        worst = max(worst, float(np.abs(got - exp).max()))
+    assert n > 100
+    assert worst < 1e-3, f"decode must invert encode; worst {worst}"
+
+
+def test_heatmap_peak_is_exactly_one():
+    """Focal loss identifies positives by target == 1.0 exactly."""
+    enc = TargetEncoder()
+    for _ in range(50):
+        c = np.random.default_rng().uniform(10, 110, size=(1, 2))
+        hm, _, mask = enc.encode(c)
+        assert hm.max() == 1.0
+        assert mask.sum() == 1
+
+
+def test_offsets_are_within_half_a_cell():
+    enc = TargetEncoder()
+    rng = np.random.default_rng(2)
+    for _ in range(200):
+        c = rng.uniform(6, 113, size=(3, 2))
+        _, off, mask = enc.encode(c)
+        m = mask[0] > 0
+        assert np.abs(off[0][m]).max() <= 0.5 + 1e-6
+        assert np.abs(off[1][m]).max() <= 0.5 + 1e-6
+
+
+def test_nms_keeps_only_local_maxima():
+    h = torch.zeros(1, 1, 10, 10)
+    h[0, 0, 5, 5] = 1.0
+    h[0, 0, 5, 6] = 0.8      # adjacent, must be suppressed
+    h[0, 0, 1, 1] = 0.6      # separate peak, must survive
+    out = nms(h)[0, 0]
+    assert out[5, 5] == 1.0
+    assert out[5, 6] == 0.0
+    assert out[1, 1] == 0.6
+
+
+def test_focal_loss_rewards_the_right_answer():
+    enc = TargetEncoder()
+    hm, _, _ = enc.encode(np.array([[40.0, 50.0], [80.0, 50.0], [40.0, 90.0]]))
+    t = torch.from_numpy(hm)[None]
+    perfect = focal_loss(torch.logit(t.clamp(1e-4, 1 - 1e-4)), t)
+    background = focal_loss(torch.full_like(t, -10.0), t)
+    assert perfect < 0.5 < background
+
+
+def test_focal_loss_handles_pure_negative_frames():
+    t = torch.zeros(1, 1, 30, 30)
+    loss = focal_loss(torch.zeros_like(t), t)
+    assert torch.isfinite(loss) and loss > 0
+
+
+def test_offset_loss_only_counts_masked_cells():
+    pred = torch.ones(1, 2, 30, 30)
+    tgt = torch.zeros(1, 2, 30, 30)
+    mask = torch.zeros(1, 1, 30, 30)
+    assert offset_loss(pred, tgt, mask).item() == 0.0
+    mask[0, 0, 5, 5] = 1.0
+    assert offset_loss(pred, tgt, mask).item() == pytest.approx(1.0)
+
+
+def test_order_roles_under_rotation_and_permutation():
+    rng = np.random.default_rng(5)
+    for _ in range(200):
+        th = rng.uniform(0, 2 * np.pi)
+        s = rng.uniform(20, 40)
+        r = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        base = np.array([[0, 0], [s, 0], [0, s]], float)   # TL, TR, BL
+        pts = base @ r.T + rng.uniform(20, 80, size=2)
+        got = order_roles(pts[rng.permutation(3)])
+        assert np.allclose(got, pts, atol=1e-6)
+
+
+def test_one_training_step_reduces_loss():
+    torch.manual_seed(0)
+    m = build("tiny")
+    enc = TargetEncoder()
+    c = np.array([[40.0, 50.0], [80.0, 50.0], [40.0, 90.0]])
+    hm, off, mask = enc.encode(c)
+    x = torch.rand(2, 1, 120, 120)
+    hm = torch.from_numpy(hm)[None].repeat(2, 1, 1, 1)
+    off = torch.from_numpy(off)[None].repeat(2, 1, 1, 1)
+    mask = torch.from_numpy(mask)[None].repeat(2, 1, 1, 1)
+
+    crit = PDPLoss()
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-3)
+    first, last = None, None
+    for _ in range(30):
+        loss, _ = crit(m(x), hm, off, mask)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        first = first if first is not None else float(loss.detach())
+        last = float(loss.detach())
+    assert last < first * 0.5, f"{first} -> {last}"
