@@ -306,3 +306,73 @@ def test_decode_with_corners_rejects_a_centre_only_model():
 
     with pytest.raises(ValueError, match="no corner head"):
         decode_with_corners(torch.zeros(1, 3, 30, 30))
+
+
+# ------------------------------------------------- variable-count detection
+
+def test_decode_detections_returns_a_variable_count():
+    """The heatmap was never limited to three capstones -- `decode`'s
+    hardcoded k was.  Occlusion and multi-symbol frames both need this."""
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.decode import decode_detections
+
+    enc = TargetEncoder()
+    for n_caps in (0, 1, 2, 3, 5):
+        c = np.array([[20.0 + 24 * i, 20.0 + 20 * (i % 3)] for i in range(n_caps)]
+                     ).reshape(-1, 2)
+        hm, off, _ = enc.encode(c)
+        p = np.clip(hm, 1e-6, 1 - 1e-6)
+        out = torch.from_numpy(
+            np.concatenate([np.log(p / (1 - p)), off], 0).astype(np.float32))[None]
+        got = decode_detections(out, threshold=0.6, max_detections=12)[0]
+        assert len(got) == n_caps, f"{n_caps} capstones -> {len(got)} detections"
+        if n_caps:
+            exp = np.array(sorted(c.tolist()))
+            assert np.abs(np.array(sorted(got.points.tolist())) - exp).max() < 1e-2
+
+
+def test_decode_detections_handles_more_than_three():
+    """A frame with four symbols has twelve capstones; k=3 would find three."""
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.decode import decode, decode_detections
+
+    enc = TargetEncoder()
+    c = np.array([[16.0 + 28 * (i % 4), 16.0 + 28 * (i // 4)] for i in range(12)])
+    hm, off, _ = enc.encode(c)
+    p = np.clip(hm, 1e-6, 1 - 1e-6)
+    out = torch.from_numpy(
+        np.concatenate([np.log(p / (1 - p)), off], 0).astype(np.float32))[None]
+
+    assert len(decode_detections(out, threshold=0.6, max_detections=12)[0]) == 12
+    # The fixed-k primitive still finds only three, by construction.
+    pts, _ = decode(out, k=3)
+    assert pts.shape[1] == 3
+
+
+def test_decode_detections_carries_corners_when_present():
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.decode import decode_detections
+
+    cfg = PDPNetConfig(**PRESETS["rf120c"])
+    enc = TargetEncoder.for_model(cfg)
+    c = np.array([[40.0, 50.0], [88.0, 50.0]])
+    q = c[:, None, :] + np.array([[-12, -12], [12, -12], [12, 12], [-12, 12]])[None]
+    hm, off, _ = enc.encode(c, q)
+    p = np.clip(hm, 1e-6, 1 - 1e-6)
+    out = torch.from_numpy(
+        np.concatenate([np.log(p / (1 - p)), off], 0).astype(np.float32))[None]
+
+    got = decode_detections(out, threshold=0.6)[0]
+    assert len(got) == 2
+    assert got.corners is not None and got.corners.shape == (2, 4, 2)
+    # Two capstones give 8 corners -- enough to over-determine a homography,
+    # where two centres give only 4 equations for 8 DOF.
+    assert got.corners.reshape(-1, 2).shape[0] == 8
+
+
+def test_decode_detections_reports_nothing_on_an_empty_heatmap():
+    from pdp.model.decode import decode_detections
+
+    out = torch.full((2, 3, 30, 30), -10.0)
+    for d in decode_detections(out, threshold=0.6):
+        assert len(d) == 0 and d.points.shape == (0, 2)

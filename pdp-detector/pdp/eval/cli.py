@@ -85,7 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--root", type=Path, default=Path("data/raw"))
     ap.add_argument("--negatives", type=int, default=2000)
     ap.add_argument("--tol", type=float, default=DEFAULT_TOL)
-    ap.add_argument("--threshold", type=float, default=0.3)
+    ap.add_argument("--threshold", type=float, default=0.6,
+                    help="score above which a peak counts as a capstone.  "
+                         "0.6 measured on occluded frames: recall 0.965 for "
+                         "0.07 spurious detections per frame; 0.3 admits "
+                         "0.55/frame, 0.7 starts costing real capstones "
+                         "under noise.")
     ap.add_argument("--fp-budget", type=float, default=0.01)
     ap.add_argument("--size", default="120x120")
     ap.add_argument("--seed", type=int, default=0)
