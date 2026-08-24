@@ -70,8 +70,12 @@ def decode(out: torch.Tensor, k: int = 3, stride: int = 4,
     return pts, scores
 
 
+CORNER_SCALE = 4.0    # must match TargetEncoder.corner_scale
+
+
 def decode_with_corners(out: torch.Tensor, k: int = 3, stride: int = 4,
-                        threshold: float = 0.0, nms_kernel: int = 3
+                        threshold: float = 0.0, nms_kernel: int = 3,
+                        corner_scale: float = CORNER_SCALE
                         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(N,11,H,W) -> (points (N,k,2), corners (N,k,4,2), scores (N,k)).
 
@@ -99,8 +103,8 @@ def decode_with_corners(out: torch.Tensor, k: int = 3, stride: int = 4,
 
     corners = []
     for c in range(4):
-        cx = (xs + ox + gather(3 + 2 * c)) * stride
-        cy = (ys + oy + gather(4 + 2 * c)) * stride
+        cx = (xs + ox + gather(3 + 2 * c) * corner_scale) * stride
+        cy = (ys + oy + gather(4 + 2 * c) * corner_scale) * stride
         corners.append(torch.stack([cx, cy], dim=-1))
     corners = torch.stack(corners, dim=2)               # (N,k,4,2)
 

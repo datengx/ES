@@ -30,6 +30,7 @@ class TargetEncoder:
     sigma: float = 1.0
     offset_radius: int = 0     # 0 = supervise offsets on the peak cell only
     n_corners: int = 0         # 4 to also encode the capstone block corners
+    corner_scale: float = 4.0  # corner targets are divided by this many cells
 
     @classmethod
     def for_model(cls, cfg, sigma: float = 1.0) -> "TargetEncoder":
@@ -98,7 +99,14 @@ class TargetEncoder:
                         off[0, y, x] = fx - x
                         off[1, y, x] = fy - y
                         if nc and corners is not None and ci < len(corners):
-                            rel = (corners[ci] - np.array([cx, cy])) / self.stride
+                            # Divide by a nominal radius so corner targets land
+                            # in roughly the same numeric range as the centre
+                            # offset.  Down-weighting the loss instead starves
+                            # the head into predicting a fraction of the true
+                            # radius; rescaling the target leaves the gradient
+                            # intact.  decode.CORNER_SCALE must match.
+                            rel = ((corners[ci] - np.array([cx, cy]))
+                                   / (self.stride * self.corner_scale))
                             off[2:2 + 2 * nc, y, x] = rel.reshape(-1)
                         mask[0, y, x] = 1.0
         return hm, off, mask

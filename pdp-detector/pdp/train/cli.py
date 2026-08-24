@@ -26,6 +26,7 @@ from ..model.macs import report as cost_report
 from ..model.pdpnet import PRESETS, PDPNetConfig, build
 from ..schema import read_jsonl
 from .curriculum import Curriculum
+from ..model.loss import LossWeights
 from .loop import TrainConfig, train
 
 
@@ -136,6 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--test-frac", type=float, default=0.15)
     ap.add_argument("--out", type=Path, default=Path("runs/exp"))
     ap.add_argument("--sigma", type=float, default=1.0)
+    ap.add_argument("--corner-weight", type=float, default=1.0,
+                    help="loss weight for the corner-offset channels")
     ap.add_argument("--edge-frac", type=float, default=0.15,
                     help="fraction of synthetic frames with capstones clipped "
                          "by the frame boundary (0 to disable)")
@@ -253,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         log_every=args.log_every,
         curriculum=Curriculum(total_epochs=args.epochs,
                               warmup_epochs=args.warmup_epochs),
+        loss=LossWeights(corner=args.corner_weight),
     )
     (args.out / "config.json").write_text(json.dumps({
         "model_preset": args.preset, "model": cfg_model.__dict__,

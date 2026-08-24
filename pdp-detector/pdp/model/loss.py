@@ -55,10 +55,14 @@ def offset_loss(pred: torch.Tensor, target: torch.Tensor,
 class LossWeights:
     heatmap: float = 1.0
     offset: float = 1.0
-    # Corner offsets are ~1-10 cells while centre offsets are +-0.5, so an
-    # equal weight would let the corner term dominate the shared trunk by an
-    # order of magnitude and drag centre precision down with it.
-    corner: float = 0.15
+    # Corner offsets run ~1-10 cells against the centre offset's +-0.5.  The
+    # first attempt down-weighted this term to 0.15 to stop it dominating the
+    # shared trunk, and that starved it: after 9 epochs the head predicted 40%
+    # of the true corner radius (4.98 px against 12.48 px true), i.e. no better
+    # than putting every corner on the centre.  Scale imbalance belongs in the
+    # TARGET, not in the gradient, so the weight is 1.0 and the encoder divides
+    # corner targets by a nominal radius instead.
+    corner: float = 1.0
     alpha: float = 2.0
     beta: float = 4.0
 
