@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     val_idx |= {gen_idx[j] for j in perm[:n_val].tolist()}
     test_idx |= {gen_idx[j] for j in perm[n_val:n_val + n_test].tolist()}
 
-    enc = TargetEncoder(sigma=args.sigma)
+    enc = TargetEncoder.for_model(cfg_model, sigma=args.sigma)
     common = dict(encoder=enc, degrade_cfg=DegradeConfig(),
                   synth_factory=partial(synth_factory))
     tr = PDPDataset([s for i, s in enumerate(specs)

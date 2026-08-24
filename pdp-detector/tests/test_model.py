@@ -14,7 +14,8 @@ from pdp.model.pdpnet import HEAD_BIAS_INIT, PDPNetConfig, PRESETS, build  # noq
 def test_shapes_and_param_count(preset):
     m = build(preset).eval()
     y = m(torch.zeros(2, 1, 120, 120))
-    assert y.shape == (2, 3, 30, 30)
+    fh, fw = m.cfg.feature_hw
+    assert y.shape == (2, 3, fh, fw)
     cost = analyze(m.cfg)
     deployed = sum(p.numel() for n, p in m.named_parameters()
                    if "body" not in n or "0.weight" in n.replace("body.", ""))
@@ -32,6 +33,45 @@ def test_head_bias_prevents_background_collapse():
     p = torch.sigmoid(m.head.bias[0]).item()
     assert 0.05 < p < 0.2, "initial heatmap prior should be low, not 0.5"
     assert m.head.bias[1].item() == 0.0 and m.head.bias[2].item() == 0.0
+
+
+@pytest.mark.parametrize("preset", sorted(PRESETS))
+def test_encoder_and_decoder_agree_on_stride(preset):
+    """A stride-8 model trained against a stride-4 encoder learns targets that
+    are wrong by a factor of two and still reports a plausible loss.  Nothing
+    checks this at runtime, so pin it here."""
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.decode import decode_numpy
+
+    cfg = PDPNetConfig(**PRESETS[preset])
+    enc = TargetEncoder.for_model(cfg)
+    assert (enc.stride, enc.out_h, enc.out_w) == (cfg.downscale,) + cfg.feature_hw
+
+    rng = np.random.default_rng(0)
+    worst, n = 0.0, 0
+    for _ in range(400):
+        c = rng.uniform(12, 107, size=(3, 2))
+        if min(np.linalg.norm(c[i] - c[j])
+               for i in range(3) for j in range(i + 1, 3)) < 4 * cfg.downscale:
+            continue
+        n += 1
+        hm, off, _ = enc.encode(c)
+        p = np.clip(hm, 1e-6, 1 - 1e-6)
+        out = np.concatenate([np.log(p / (1 - p)), off], 0)
+        pts, _ = decode_numpy(out, 3, cfg.downscale)
+        worst = max(worst, float(np.abs(np.array(sorted(pts.tolist()))
+                                        - np.array(sorted(c.tolist()))).max()))
+    assert n > 50
+    assert worst < 1e-3, f"{preset}: round-trip error {worst}"
+
+
+def test_single_core_presets_fit_the_budget():
+    """One A53 core at 1.6 GHz gives 6.4-9.6 MMAC in 5 ms; the plan's 25 MMAC
+    is a four-core figure."""
+    for preset, limit in (("a53", 6.5), ("a53s8", 8.0)):
+        c = analyze(PDPNetConfig(**PRESETS[preset]))
+        assert c.total_macs / 1e6 <= limit
+        assert c.rf_input_px >= 120
 
 
 def test_pixel_unshuffle_is_free_and_lossless():

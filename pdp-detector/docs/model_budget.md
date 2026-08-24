@@ -165,28 +165,71 @@ aarch64 NEON build vs PyTorch, 64 frames:  max |diff| = 5.96e-06   PASS
 That validates **correctness** of the NEON kernels. Emulated timings are
 meaningless and are not reported.
 
-## Projected Cortex-A53 cost
+## Projected cost on ONE Cortex-A53 core
 
-Still a projection — it must be confirmed on target under sustained load.
+**The plan's ~25 MMAC budget is a four-core number.** On a single core it is
+not achievable, and this is the constraint that actually decides the
+architecture.
 
 A Cortex-A53 has a 128-bit NEON register file over a 64-bit datapath: a q-form
 `FMLA` issues as two 64-bit micro-ops, giving 4 FP32 MACs per 2 cycles, i.e.
-**2 MAC/cycle/core**. At 1.6 GHz that is 3.2 GMAC/s per core.
+**2 MAC/cycle/core**. At 1.6 GHz that is 3.2 GMAC/s at 100% of peak. Taking
+40-60% of that for a hand-written direct convolution, a **5 ms single-core
+budget is 6.4 - 9.6 MMAC**.
 
-Taking 40-60% of that for a hand-written direct convolution, and the ~3.1-3.6x
-thread scaling measured above:
+| preset | MMAC | 1-core est. @50% | RF px | params | fits 5 ms on 1 core? |
+|---|---|---|---|---|---|
+| `spec` | 43.68 | 27.3 ms | 60 | 48,531 | no, 5.5x over |
+| `rf120` | 43.68 | 27.3 ms | 124 | 48,531 | no, 5.5x over |
+| `tiny` | 22.38 | 14.0 ms | 124 | 24,867 | no, 2.8x over |
+| **`a53`** | **6.39** | **4.0 ms** | 124 | 7,107 | **yes** |
+| **`a53s8`** | **7.93** | **5.0 ms** | 120 | 35,235 | **marginal** |
 
-| preset | MMAC | per core | across 4 cores | fits 5 ms? |
-|---|---|---|---|---|
-| `spec` / `rf120` | 43.68 | 22.8 - 34.1 ms | **6.7 - 10.0 ms** | no |
-| `tiny` | 22.38 | 11.7 - 17.5 ms | **3.8 - 5.7 ms** | marginal |
+### The two single-core presets
 
-DVFS backing off 1.6 GHz once the SoC warms makes all of these optimistic.
-Benchmark for minutes, not seconds.
+They spend the same budget in opposite ways, and which one wins is an
+empirical question -- train both.
 
-**Context that matters:** in the cascade this cost is paid only on frames
-where the classical detector already returned fewer than three capstones. At a
-95% classical success rate the amortised cost is ~5% of the above, so even
-`spec` at 10 ms averages under 0.5 ms per frame. The 5 ms budget is a
-worst-case latency bound, not a throughput bound, and which of those actually
-constrains you should decide the preset.
+**`a53`** keeps the 4x downscale, so the heatmap stays 30x30 and the offset
+head only has to cover +-2 px. It pays for that by being very narrow:
+(12,12,16,16) channels, 7.1k parameters. The risk is capacity.
+
+**`a53s8`** keeps the channel width of `tiny` and buys the MACs back with an
+8x downscale: 15x15 features, one quarter the spatial positions. Five times
+the parameters, but the offset head now covers +-4 px, and two capstones of a
+small code can land in neighbouring cells -- at 1.5 px per module a v1 symbol
+puts its capstone centres only ~21 px, i.e. 2.6 cells, apart. The risk is
+spatial resolution.
+
+Both were verified end to end: host parity vs PyTorch (3.6e-06 and 9.5e-06),
+aarch64 NEON parity under qemu (3.3e-06 and 8.5e-06), and exact target
+encode/decode round trips at their own strides.
+
+Host reference timings, single thread, Xeon 2.8 GHz: `a53` 1.76 ms, `a53s8`
+2.68 ms, against `tiny` 6.42 ms and `spec` 9.54 ms.
+
+### If neither fits on target
+
+In rough order of how much they cost you:
+
+1. **Raise the latency bound.** In the cascade this runs only on frames the
+   classical detector already failed. At a 95% classical hit rate, even
+   `tiny` at 14 ms averages 0.7 ms per frame. If 5 ms is a throughput target
+   rather than a hard per-frame deadline, `tiny` is already fine and buys real
+   capacity.
+2. **Int8.** ~2x on ARMv8.0, not 4x -- there is no `SDOT`, so it lowers to
+   `SMULL`/`SMLAL` widening chains plus requantisation. That brings `tiny`
+   into range. `pdp/export/quantize.py` has the calibration and a
+   fake-quantise simulation to bound the accuracy cost before writing kernels.
+3. **Optimise the kernel.** It currently runs at ~10% of AVX2 peak on the host
+   because the vectorised span is 28 elements wide. On NEON that same span is
+   7 full vectors rather than 3.5, so the gap should be smaller on target --
+   but measure before assuming either way.
+4. **Shrink the input.** 96x96 instead of 120x120 is a 1.56x MAC reduction and
+   costs module resolution, which is the one thing this detector cannot spare.
+   Last resort.
+
+**All of the above is arithmetic, not measurement.** Nothing here has run on a
+Cortex-A53. The first thing to do on target is benchmark `a53`, `a53s8` and
+`tiny` under sustained load -- for minutes, not seconds, since DVFS will back
+off 1.6 GHz once the SoC warms.

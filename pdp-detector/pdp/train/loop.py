@@ -44,7 +44,7 @@ def cosine_lr(step: int, total: int, base: float, min_lr: float,
 
 
 @torch.no_grad()
-def evaluate(model: PDPNet, loader, device: str, stride: int = 4,
+def evaluate(model: PDPNet, loader, device: str, stride: int | None = None,
              tol_px: float = 2.0) -> dict:
     """Recall @ tol and offset error, reported separately.
 
@@ -53,6 +53,8 @@ def evaluate(model: PDPNet, loader, device: str, stride: int = 4,
     blended number hides exactly that.
     """
     model.eval()
+    if stride is None:
+        stride = model.cfg.downscale
     hits = tot = 0
     dists: list[float] = []
     peak_hits = peak_tot = 0

@@ -1,7 +1,7 @@
 # PDP Corner Detector
 
 A neural detector for QR **Position Detection Patterns** (finder patterns /
-"capstones") at 120x120 px input, sized for a quad-core Cortex-A53 @ 1.6 GHz
+"capstones") at 120x120 px input, sized for a Cortex-A53 @ 1.6 GHz
 and intended as a fallback stage behind an existing classical rule-based
 detector.
 
@@ -11,6 +11,14 @@ RS decodes, the sampling grid geometry was correct, therefore the capstone
 centres that produced it were correct. That yields exact, zero-human-cost
 labels on the easy 95% of frames. The model is then trained to reproduce those
 labels under degradations that break the classical detector.
+
+> **Picking this up fresh?** Start with [docs/HANDOFF.md](docs/HANDOFF.md) —
+> current state, what is and is not verified, and the next steps in order.
+> `CLAUDE.md` carries the same context for an agent session.
+>
+> **The deployment target is a SINGLE Cortex-A53 core.** The plan's ~25 MMAC
+> budget assumes four; on one core, 5 ms buys 6.4–9.6 MMAC. See the preset
+> table below and [docs/model_budget.md](docs/model_budget.md).
 
 ## Status
 
@@ -31,7 +39,7 @@ this repository**, with the check that establishes it:
 | Coordinate convention vs `cv2.resize` | agrees to **<0.12 px**; naive scaling off by >0.25 px | `test_scale_matrix_matches_cv2_resize` |
 | End-to-end training convergence | cell recall 0.005 → 0.95 | see [Training](#5-training) |
 
-83 tests, all passing. The C runtime builds warning-clean under
+119 tests, all passing. The C runtime builds warning-clean under
 `-Wall -Wextra -Wpedantic`.
 
 **Not verified here, because it needs data or hardware this repo does not
@@ -58,11 +66,19 @@ better than the detector it backs up.
 
 **Dilation is free**, so #2 costs nothing to fix:
 
-| preset | dilations | MMAC | params | RF px | 1 thr | 4 thr | budget | RF target |
-|---|---|---|---|---|---|---|---|---|
-| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 9.5 ms | 2.68 ms | ✗ | ✗ |
-| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 13.0 ms | 3.61 ms | ✗ | ✓ |
-| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.4 ms** | **2.05 ms** | ✓ | ✓ |
+| preset | MMAC | params | RF px | host 1-thread | est. 1-core A53 | fits 5 ms? |
+|---|---|---|---|---|---|---|
+| `spec` (default) | 43.68 | 48,531 | 60 | 9.5 ms | 27.3 ms | ✗ |
+| `rf120` | 43.68 | 48,531 | 124 | 13.0 ms | 27.3 ms | ✗ |
+| `tiny` | 22.38 | 24,867 | 124 | 6.4 ms | 14.0 ms | ✗ |
+| **`a53`** | **6.39** | 7,107 | 124 | **1.8 ms** | **4.0 ms** | ✓ |
+| **`a53s8`** | **7.93** | 35,235 | 120 | **2.7 ms** | **5.0 ms** | ~ |
+
+**On a single A53 core the plan's ~25 MMAC budget is unreachable** — that
+figure assumes four cores. One core at 1.6 GHz gives 6.4–9.6 MMAC in 5 ms, so
+`a53` and `a53s8` exist for that case; they trade narrow-but-full-resolution
+against wide-but-stride-8. Train both. Dilation is free in FLOPs but **not** in
+wall clock (`spec` and `rf120` have identical MACs, rf120 measures 22% slower).
 
 Host reference timings (Xeon 2.8 GHz), useful only for comparing presets — not
 A53 numbers. The NEON path is cross-compiled and validated separately
@@ -97,7 +113,7 @@ and does nothing in the field.
 ```bash
 pip install -r requirements.txt
 make -C runtime            # reference C runtime
-make test                  # 83 tests
+make test                  # 119 tests
 ```
 
 Python 3.11+. `torch` is only needed for training/export; the labeler and
@@ -276,7 +292,7 @@ pdp/
   export/                BN folding, blob, ONNX, int8 analysis
 runtime/                 reference C + NEON, parity harness
 labeler_native/          how to patch quirc as a third backend
-tests/                   83 tests
+tests/                   119 tests
 docs/
 ```
 

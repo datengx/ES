@@ -82,10 +82,24 @@ class PDPNetConfig:
 # only in the dilation ladder, costs identically many MACs and parameters, and
 # is the one that actually reaches the ~120 px receptive field the plan asks
 # for (see docs/model_budget.md).
+# `a53` and `a53s8` target a SINGLE Cortex-A53 core.  One core at 1.6 GHz with
+# 2 MAC/cycle gives ~8 MMAC in 5 ms at 50% of peak -- so the plan's 25 MMAC is
+# a four-core budget, and none of the presets above fit on one core.  The two
+# single-core presets spend that budget differently:
+#   a53    keeps the 4x downscale, so the offset head still only has to cover
+#          +-2 px, but the network is very narrow (7k parameters).
+#   a53s8  keeps the channel width and buys the MACs back with an 8x
+#          downscale.  Five times the parameters, but a 15x15 heatmap: the
+#          offset head covers +-4 px, and two capstones of a small code can
+#          land in neighbouring cells.
+# Which wins is an empirical question -- train both.
 PRESETS: dict[str, dict] = {
     "spec": {},
     "rf120": {"dilations": (1, 2, 4, 8)},
     "tiny": {"channels": (24, 24, 32, 32), "dilations": (1, 2, 4, 8)},
+    "a53": {"channels": (12, 12, 16, 16), "dilations": (1, 2, 4, 8)},
+    "a53s8": {"downscale": 8, "channels": (24, 24, 32, 32),
+              "dilations": (1, 1, 2, 3)},
 }
 
 

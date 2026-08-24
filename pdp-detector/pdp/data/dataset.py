@@ -30,6 +30,20 @@ class TargetEncoder:
     sigma: float = 1.0
     offset_radius: int = 0     # 0 = supervise offsets on the peak cell only
 
+    @classmethod
+    def for_model(cls, cfg, sigma: float = 1.0) -> "TargetEncoder":
+        """Derive the encoding from a model config.
+
+        The encoder and the decoder have to agree on stride and grid size, and
+        nothing checks that at runtime -- a stride-8 model trained against a
+        stride-4 encoder simply learns targets wrong by a factor of two and
+        still reports a perfectly plausible loss.  Deriving both from one
+        config is the only thing that stays correct when a preset changes the
+        downscale.
+        """
+        fh, fw = cfg.feature_hw
+        return cls(stride=cfg.downscale, out_h=fh, out_w=fw, sigma=sigma)
+
     def encode(self, centers: np.ndarray
                ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """centers (K,2) in input pixels -> (heatmap, offsets, offset_mask).
