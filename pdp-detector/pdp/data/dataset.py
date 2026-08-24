@@ -29,6 +29,7 @@ class TargetEncoder:
     out_w: int = 30
     sigma: float = 1.0
     offset_radius: int = 0     # 0 = supervise offsets on the peak cell only
+    n_corners: int = 0         # 4 to also encode the capstone block corners
 
     @classmethod
     def for_model(cls, cfg, sigma: float = 1.0) -> "TargetEncoder":
@@ -42,24 +43,35 @@ class TargetEncoder:
         downscale.
         """
         fh, fw = cfg.feature_hw
-        return cls(stride=cfg.downscale, out_h=fh, out_w=fw, sigma=sigma)
+        return cls(stride=cfg.downscale, out_h=fh, out_w=fw, sigma=sigma,
+                   n_corners=4 if getattr(cfg, "predict_corners", False) else 0)
 
-    def encode(self, centers: np.ndarray
+    def encode(self, centers: np.ndarray, corners: np.ndarray | None = None
                ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """centers (K,2) in input pixels -> (heatmap, offsets, offset_mask).
 
         heatmap     (1, H, W) float32, Gaussian peaks at 1.0
-        offsets     (2, H, W) float32
+        offsets     (2 + 2*n_corners, H, W) float32
         offset_mask (1, H, W) float32, 1 where the offset loss applies
+
+        `corners` is (K, 4, 2) in input pixels, required when `n_corners` is
+        set.  Corner targets are stored relative to the capstone CENTRE, not
+        to the cell: the corner head then learns the block's shape only, does
+        not have to re-learn the centre's sub-cell position, and an error in
+        the centre does not double-count into all four corners.
         """
+        nc = int(self.n_corners)
         hm = np.zeros((1, self.out_h, self.out_w), dtype=np.float32)
-        off = np.zeros((2, self.out_h, self.out_w), dtype=np.float32)
+        off = np.zeros((2 + 2 * nc, self.out_h, self.out_w), dtype=np.float32)
         mask = np.zeros((1, self.out_h, self.out_w), dtype=np.float32)
+        if nc and corners is not None:
+            corners = np.asarray(corners, dtype=np.float64).reshape(-1, nc, 2)
 
         ys, xs = np.mgrid[0:self.out_h, 0:self.out_w].astype(np.float32)
         two_s2 = 2.0 * self.sigma * self.sigma
 
-        for cx, cy in np.asarray(centers, dtype=np.float64).reshape(-1, 2):
+        for ci, (cx, cy) in enumerate(
+                np.asarray(centers, dtype=np.float64).reshape(-1, 2)):
             fx, fy = cx / self.stride, cy / self.stride
             kx, ky = int(round(fx)), int(round(fy))
             if not (0 <= kx < self.out_w and 0 <= ky < self.out_h):
@@ -85,6 +97,9 @@ class TargetEncoder:
                     if 0 <= x < self.out_w and 0 <= y < self.out_h:
                         off[0, y, x] = fx - x
                         off[1, y, x] = fy - y
+                        if nc and corners is not None and ci < len(corners):
+                            rel = (corners[ci] - np.array([cx, cy])) / self.stride
+                            off[2:2 + 2 * nc, y, x] = rel.reshape(-1)
                         mask[0, y, x] = 1.0
         return hm, off, mask
 
@@ -128,6 +143,7 @@ class PDPDataset:
         self.degrade_cfg = degrade_cfg
         self.augment_cfg = augment_cfg
         self.epoch_len = epoch_len or len(self.specs)
+        self._last_corners: np.ndarray | None = None
 
         # Precompute a cumulative distribution once.  `rng.choice(n, p=...)`
         # rebuilds the CDF on every call, which is O(n) per sample -- and the
@@ -153,6 +169,21 @@ class PDPDataset:
         i = int(np.searchsorted(self._cdf, rng.random(), side="right"))
         return self.specs[min(i, len(self.specs) - 1)]
 
+    def corners_from_pose(self, homography, version) -> np.ndarray | None:
+        """Capstone block corners in image pixels, from the sample's pose.
+
+        Exact by construction -- the same homography that placed the code
+        places its corners -- so the corner head trains against ground truth
+        with no estimation step in between.
+        """
+        if self.encoder.n_corners != 4 or homography is None or not version:
+            return None
+        from ..geometry import apply_h, capstone_corners_module
+
+        mods = capstone_corners_module(int(version))
+        return apply_h(np.asarray(homography),
+                       mods.reshape(-1, 2)).reshape(3, 4, 2)
+
     def build(self, idx: int) -> tuple[np.ndarray, np.ndarray]:
         """Return (image (H,W) float, centers (K,2)) after augmentation."""
         from ..datagen.augment import random_rewarp, resize_with_labels
@@ -161,9 +192,11 @@ class PDPDataset:
         rng = self._rng(idx)
         spec = self._pick(rng)
 
+        corners = None
         if spec.kind == "synthetic" and self.synth_factory is not None:
             s = self.synth_factory(rng, self.out_w, self.out_h)
             img, centers, module_px = s.image, s.centers, s.module_px
+            corners = self.corners_from_pose(s.homography, s.version)
         elif spec.kind == "negative":
             img = np.asarray(spec.image, dtype=np.float64)
             if img.shape != (self.out_h, self.out_w):
@@ -180,6 +213,7 @@ class PDPDataset:
                 from ..geometry import module_px_size
 
                 module_px = module_px_size(h, spec.version)
+                corners = self.corners_from_pose(h, spec.version)
             else:
                 centers = np.asarray(spec.centers, dtype=np.float64).reshape(-1, 2)
                 img, centers = resize_with_labels(img, centers,
@@ -191,11 +225,12 @@ class PDPDataset:
             # final, so every blur radius and noise sigma is in target pixels.
             img = degrade(img, rng, self.degrade_cfg, self.severity,
                           centers if len(centers) else None, module_px)
+        self._last_corners = corners
         return img, centers
 
     def __getitem__(self, idx: int):
         img, centers = self.build(idx)
-        hm, off, mask = self.encoder.encode(centers)
+        hm, off, mask = self.encoder.encode(centers, self._last_corners)
         x = np.asarray(img, dtype=np.float32)[None, ...]
         return x, hm, off, mask
 

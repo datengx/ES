@@ -232,9 +232,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume is not None:
         import torch
 
-        model.load_state_dict(torch.load(args.resume, map_location="cpu",
-                                         weights_only=False)["model"])
-        print(f"resumed from {args.resume}")
+        state = torch.load(args.resume, map_location="cpu",
+                           weights_only=False)["model"]
+        own = model.state_dict()
+        # Load every tensor whose shape matches and report the rest.  Turning
+        # on the corner head changes only the final 1x1 conv, so the whole
+        # trunk transfers and only the head is re-initialised -- silently
+        # dropping mismatched keys would hide a genuine architecture mismatch,
+        # so they are named.
+        keep = {k: v for k, v in state.items()
+                if k in own and own[k].shape == v.shape}
+        skipped = sorted(set(state) ^ set(keep))
+        model.load_state_dict(keep, strict=False)
+        print(f"resumed from {args.resume}: loaded {len(keep)}/{len(own)} tensors")
+        if skipped:
+            print(f"  re-initialised (shape change or absent): {', '.join(skipped)}")
     tcfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
         num_workers=args.workers, seed=args.seed, device=args.device,

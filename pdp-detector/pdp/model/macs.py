@@ -76,9 +76,10 @@ def analyze(cfg: PDPNetConfig | None = None) -> ModelCost:
                                 macs, params, rf))
         cin = cout
 
-    head_macs = cin * cfg.head_channels * fh * fw
-    head_params = cin * cfg.head_channels + cfg.head_channels
-    layers.append(LayerCost("head", cin, cfg.head_channels, 1, 1, fh, fw,
+    hc = cfg.head_channels
+    head_macs = cin * hc * fh * fw
+    head_params = cin * hc + hc
+    layers.append(LayerCost("head", cin, hc, 1, 1, fh, fw,
                             head_macs, head_params, rf))
 
     # BatchNorm contributes 2 learnable parameters per channel while training;

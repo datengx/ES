@@ -15,7 +15,7 @@ def test_shapes_and_param_count(preset):
     m = build(preset).eval()
     y = m(torch.zeros(2, 1, 120, 120))
     fh, fw = m.cfg.feature_hw
-    assert y.shape == (2, 3, fh, fw)
+    assert y.shape == (2, m.cfg.head_channels, fh, fw)
     cost = analyze(m.cfg)
     deployed = sum(p.numel() for n, p in m.named_parameters()
                    if "body" not in n or "0.weight" in n.replace("body.", ""))
@@ -219,3 +219,90 @@ def test_one_training_step_reduces_loss():
         first = first if first is not None else float(loss.detach())
         last = float(loss.detach())
     assert last < first * 0.5, f"{first} -> {last}"
+
+
+# ------------------------------------------------------------ corner head
+
+def test_corner_head_adds_eight_channels_and_little_cost():
+    """Three centres give 6 equations for a homography's 8 DOF, so centre-only
+    output cannot recover perspective at any accuracy.  The corner channels
+    are a 1x1 conv at feature resolution -- they must stay nearly free."""
+    for base, withc in (("a53", "a53c"), ("rf120", "rf120c")):
+        b = analyze(PDPNetConfig(**PRESETS[base]))
+        c = analyze(PDPNetConfig(**PRESETS[withc]))
+        assert PDPNetConfig(**PRESETS[base]).head_channels == 3
+        assert PDPNetConfig(**PRESETS[withc]).head_channels == 11
+        assert c.total_macs > b.total_macs
+        assert (c.total_macs - b.total_macs) / b.total_macs < 0.02
+
+
+def test_corner_encode_decode_roundtrip_is_exact():
+    """Corners must survive encode -> decode as faithfully as centres."""
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.decode import decode_with_corners
+
+    cfg = PDPNetConfig(**PRESETS["rf120c"])
+    enc = TargetEncoder.for_model(cfg)
+    assert enc.n_corners == 4
+
+    rng = np.random.default_rng(0)
+    worst_c = worst_q = 0.0
+    n = 0
+    for _ in range(300):
+        c = rng.uniform(20, 99, size=(3, 2))
+        if min(np.linalg.norm(c[i] - c[j])
+               for i in range(3) for j in range(i + 1, 3)) < 28:
+            continue
+        n += 1
+        half = rng.uniform(4.0, 12.0)
+        q = c[:, None, :] + np.array([[-half, -half], [half, -half],
+                                      [half, half], [-half, half]])[None]
+        hm, off, _ = enc.encode(c, q)
+        p = np.clip(hm, 1e-6, 1 - 1e-6)
+        out = torch.from_numpy(
+            np.concatenate([np.log(p / (1 - p)), off], 0).astype(np.float32))[None]
+        pts, cors, _ = decode_with_corners(out, k=3, stride=cfg.downscale)
+
+        gp = np.array(sorted(pts[0].numpy().tolist()))
+        ep = np.array(sorted(c.tolist()))
+        worst_c = max(worst_c, float(np.abs(gp - ep).max()))
+
+        got_q = cors[0].numpy()
+        for j in range(3):
+            k = int(np.argmin(np.linalg.norm(c - pts[0].numpy()[j], axis=1)))
+            worst_q = max(worst_q, float(np.abs(np.sort(got_q[j], axis=0)
+                                                - np.sort(q[k], axis=0)).max()))
+    assert n > 50
+    assert worst_c < 1e-3, f"centre round-trip {worst_c}"
+    assert worst_q < 1e-2, f"corner round-trip {worst_q}"
+
+
+def test_corner_loss_is_reported_separately():
+    from pdp.data.dataset import TargetEncoder
+    from pdp.model.loss import PDPLoss
+
+    enc = TargetEncoder.for_model(PDPNetConfig(**PRESETS["rf120c"]))
+    c = np.array([[40.0, 50.0], [80.0, 50.0], [40.0, 90.0]])
+    q = c[:, None, :] + np.array([[-14, -14], [14, -14], [14, 14], [-14, 14]])[None]
+    hm, off, mask = enc.encode(c, q)
+
+    def t(a):
+        return torch.from_numpy(a)[None]
+
+    _, parts = PDPLoss()(build("rf120c")(torch.rand(1, 1, 120, 120)),
+                         t(hm), t(off), t(mask))
+    assert "loss_cor" in parts and np.isfinite(parts["loss_cor"])
+    assert parts["loss_cor"] > 0
+
+    hm2, off2, mask2 = TargetEncoder.for_model(
+        PDPNetConfig(**PRESETS["rf120"])).encode(c)
+    _, parts2 = PDPLoss()(build("rf120")(torch.rand(1, 1, 120, 120)),
+                          t(hm2), t(off2), t(mask2))
+    assert "loss_cor" not in parts2
+
+
+def test_decode_with_corners_rejects_a_centre_only_model():
+    from pdp.model.decode import decode_with_corners
+
+    with pytest.raises(ValueError, match="no corner head"):
+        decode_with_corners(torch.zeros(1, 3, 30, 30))

@@ -61,12 +61,23 @@ class PDPNetConfig:
     channels: tuple[int, ...] = (32, 32, 48, 48)
     dilations: tuple[int, ...] = (1, 1, 2, 3)
     in_channels: int = 1
-    head_channels: int = 3          # [heatmap, dx, dy]
     input_hw: tuple[int, int] = (120, 120)
+    # Predict each capstone's 4 outer block corners as offsets from its
+    # centre, in addition to the centre itself.  Three centres give 6
+    # equations for a homography's 8 DOF, so centre-only output can never
+    # recover perspective -- measured, decode rate falls to 0.67 at 60 deg of
+    # tilt even with exact centres, while a homography from 12 corners holds
+    # at 1.00.  The extra channels are a 1x1 conv at 30x30: under 2% of MACs.
+    predict_corners: bool = False
 
     def __post_init__(self) -> None:
         if len(self.channels) != len(self.dilations):
             raise ValueError("channels and dilations must be the same length")
+
+    @property
+    def head_channels(self) -> int:
+        """[heatmap, dx, dy] plus 4 corners x (dx, dy) when enabled."""
+        return 3 + (8 if self.predict_corners else 0)
 
     @property
     def stem_channels(self) -> int:
@@ -100,6 +111,10 @@ PRESETS: dict[str, dict] = {
     "a53": {"channels": (12, 12, 16, 16), "dilations": (1, 2, 4, 8)},
     "a53s8": {"downscale": 8, "channels": (24, 24, 32, 32),
               "dilations": (1, 1, 2, 3)},
+    # Same networks, with the corner head that makes perspective recoverable.
+    "a53c": {"channels": (12, 12, 16, 16), "dilations": (1, 2, 4, 8),
+             "predict_corners": True},
+    "rf120c": {"dilations": (1, 2, 4, 8), "predict_corners": True},
 }
 
 

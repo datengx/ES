@@ -55,6 +55,10 @@ def offset_loss(pred: torch.Tensor, target: torch.Tensor,
 class LossWeights:
     heatmap: float = 1.0
     offset: float = 1.0
+    # Corner offsets are ~1-10 cells while centre offsets are +-0.5, so an
+    # equal weight would let the corner term dominate the shared trunk by an
+    # order of magnitude and drag centre precision down with it.
+    corner: float = 0.15
     alpha: float = 2.0
     beta: float = 4.0
 
@@ -67,11 +71,18 @@ class PDPLoss(torch.nn.Module):
     def forward(self, out: torch.Tensor, hm: torch.Tensor, off: torch.Tensor,
                 mask: torch.Tensor) -> tuple[torch.Tensor, dict]:
         l_hm = focal_loss(out[:, :1], hm, self.w.alpha, self.w.beta)
-        l_off = offset_loss(out[:, 1:3], off, mask)
+        l_off = offset_loss(out[:, 1:3], off[:, 0:2], mask)
         total = self.w.heatmap * l_hm + self.w.offset * l_off
         # Reported separately because they fail independently: a model can hold
         # a fine heatmap AP while its offset head quietly diverges, and a
         # single blended number hides exactly that.
-        return total, {"loss": float(total.detach()),
-                       "loss_hm": float(l_hm.detach()),
-                       "loss_off": float(l_off.detach())}
+        parts = {"loss_hm": float(l_hm.detach()), "loss_off": float(l_off.detach())}
+
+        if out.shape[1] > 3 and off.shape[1] > 2:
+            n = min(out.shape[1] - 3, off.shape[1] - 2)
+            l_cor = offset_loss(out[:, 3:3 + n], off[:, 2:2 + n], mask)
+            total = total + self.w.corner * l_cor
+            parts["loss_cor"] = float(l_cor.detach())
+
+        parts["loss"] = float(total.detach())
+        return total, parts

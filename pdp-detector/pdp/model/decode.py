@@ -62,6 +62,47 @@ def decode(out: torch.Tensor, k: int = 3, stride: int = 4,
     return pts, scores
 
 
+def decode_with_corners(out: torch.Tensor, k: int = 3, stride: int = 4,
+                        threshold: float = 0.0, nms_kernel: int = 3
+                        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(N,11,H,W) -> (points (N,k,2), corners (N,k,4,2), scores (N,k)).
+
+    Corner channels are offsets from the capstone CENTRE in cell units, so a
+    corner lands at ``(cell + centre_offset + corner_offset) * stride``.  Three
+    centres give 6 equations for a homography's 8 DOF; these 12 points span the
+    symbol and over-determine it, which is what makes perspective recoverable.
+    """
+    if out.shape[1] < 11:
+        raise ValueError(f"model has no corner head: {out.shape[1]} channels")
+
+    heat = nms(torch.sigmoid(out[:, :1]), nms_kernel)
+    scores, xs, ys = topk(heat, k)
+
+    n, _, _, w = out.shape
+    flat = (ys * w + xs).long()
+
+    def gather(ch):
+        return out[:, ch].reshape(n, -1).gather(1, flat)
+
+    ox, oy = gather(1), gather(2)
+    px = (xs + ox) * stride
+    py = (ys + oy) * stride
+    pts = torch.stack([px, py], dim=-1)
+
+    corners = []
+    for c in range(4):
+        cx = (xs + ox + gather(3 + 2 * c)) * stride
+        cy = (ys + oy + gather(4 + 2 * c)) * stride
+        corners.append(torch.stack([cx, cy], dim=-1))
+    corners = torch.stack(corners, dim=2)               # (N,k,4,2)
+
+    if threshold > 0.0:
+        bad = scores < threshold
+        pts = pts.masked_fill(bad.unsqueeze(-1), float("nan"))
+        corners = corners.masked_fill(bad[..., None, None], float("nan"))
+    return pts, corners, scores
+
+
 def decode_numpy(out: np.ndarray, k: int = 3, stride: int = 4,
                  threshold: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Same decode for the exported/reference path, without torch autograd."""

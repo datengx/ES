@@ -67,6 +67,25 @@ def pdp_centers_module(version: int) -> np.ndarray:
     )
 
 
+def capstone_corners_module(version: int) -> np.ndarray:
+    """Outer corners of the three 7x7 finder blocks, module coords, (3,4,2).
+
+    Ordered per capstone as the block's own (u,v), (u+7,v), (u+7,v+7),
+    (u,v+7) -- i.e. in MODULE space, not image space.  That ordering is the
+    whole point: it is what makes each predicted corner a correspondence with
+    a known module coordinate, and therefore usable in a homography fit.
+
+    Three capstone centres give only 6 equations for a homography's 8 degrees
+    of freedom, so centres alone determine an affine and leave perspective
+    unconstrained.  These 12 points span the symbol and over-determine it.
+    """
+    n = float(grid_size(version))
+    out = []
+    for u, v in ((0.0, 0.0), (n - 7.0, 0.0), (0.0, n - 7.0)):
+        out.append([[u, v], [u + 7.0, v], [u + 7.0, v + 7.0], [u, v + 7.0]])
+    return np.asarray(out, dtype=np.float64)
+
+
 def code_quad_module(version: int) -> np.ndarray:
     """Outer corners of the symbol (excluding quiet zone), TL,TR,BR,BL."""
     n = float(grid_size(version))
