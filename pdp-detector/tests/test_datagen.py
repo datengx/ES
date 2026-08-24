@@ -132,3 +132,77 @@ def test_negatives_are_valid_images(kind):
         assert 0.0 <= img.min() and img.max() <= 1.0
         assert np.isfinite(img).all()
         assert img.std() > 1e-3, "a negative with no structure tests nothing"
+
+
+# ------------------------------------------------- boundary-clipped capstones
+
+def test_edge_sample_places_the_target_at_the_requested_distance():
+    from pdp.datagen.edge_cases import make_edge_sample
+
+    rng = np.random.default_rng(0)
+    for d in (3.5, 1.5, 0.5, 0.0):
+        for edge in ("left", "right", "top", "bottom"):
+            s = make_edge_sample(rng, d, capstone=0, edge=edge, version=2,
+                                 module_px=4.0, max_tilt_deg=10)
+            cx, cy = s.centers[0]
+            got = {"left": cx, "right": 119 - cx,
+                   "top": cy, "bottom": 119 - cy}[edge]
+            assert abs(got / s.module_px - d) < 0.2, (
+                f"{edge} d={d}: got {got / s.module_px:.2f} modules")
+
+
+def test_edge_sample_keeps_the_other_capstones_in_frame():
+    """Otherwise a miss cannot be attributed to the clipped capstone."""
+    from pdp.datagen.edge_cases import make_edge_sample
+
+    rng = np.random.default_rng(1)
+    ok = 0
+    for _ in range(60):
+        s = make_edge_sample(rng, 0.5, max_tilt_deg=20)
+        inside = s.inside(120, 120)
+        others = [i for i in range(3) if i != s.capstone]
+        assert (s.others_margin_px > 0) == all(inside[i] for i in others)
+        ok += int(all(inside[i] for i in others))
+    # Not every pose admits a placement with the other two clear, so the
+    # generator reports `others_margin_px` and the evaluation filters on it
+    # rather than pretending the constraint always holds.
+    assert ok >= 51, f"only {ok}/60 kept the other capstones in frame"
+
+
+def test_edge_sample_labels_are_exact():
+    from pdp.datagen.edge_cases import make_edge_sample
+    from pdp.geometry import apply_h, pdp_centers_module
+
+    rng = np.random.default_rng(2)
+    for _ in range(20):
+        s = make_edge_sample(rng, 1.0)
+        expect = apply_h(s.homography, pdp_centers_module(s.version))
+        assert np.allclose(s.centers, expect, atol=1e-12)
+
+
+def test_relaxed_margin_moves_centres_to_the_boundary():
+    """What the default generator excludes is a centre near the edge.
+
+    It does *not* exclude a clipped 7x7 ring -- `edge_margin_px` constrains
+    only the centre, and a ring is 3.5 modules across, so clipped rings occur
+    routinely at the default setting.  The gap the relaxed generator fills is
+    specifically centres in the outermost couple of pixels, which is where the
+    trained model was measured to fail sharply.
+    """
+    rng = np.random.default_rng(3)
+    strict_min, relaxed_min = [], []
+    for _ in range(120):
+        for kw, sink in (({}, strict_min),
+                         (dict(edge_margin_px=0.0, min_centers_in_frame=3),
+                          relaxed_min)):
+            s = make_sample(rng, version_range=(1, 4),
+                            module_px_range=(2.5, 5.0), **kw)
+            c = s.centers
+            sink.append(float(np.min([c[:, 0].min(), c[:, 1].min(),
+                                      119 - c[:, 0].max(),
+                                      119 - c[:, 1].max()])))
+            # Every centre must stay representable in the heatmap.
+            assert (c >= 0).all() and (c <= 119).all()
+
+    assert min(strict_min) >= 2.0 - 1e-6, "default must keep centres >=2 px in"
+    assert min(relaxed_min) < 1.0, "relaxed must reach the boundary"

@@ -235,7 +235,9 @@ def make_sample(rng: np.random.Generator, out_w: int = 120, out_h: int = 120,
                 max_tilt_deg: float = 60.0,
                 supersample: int = 4,
                 contrast: tuple[float, float] | None = None,
-                require_full_symbol: bool = False) -> SyntheticSample:
+                require_full_symbol: bool = False,
+                edge_margin_px: float = 2.0,
+                min_centers_in_frame: int = 3) -> SyntheticSample:
     """Render one fully synthetic labelled frame."""
     if payload is None:
         length = int(rng.integers(6, 48))
@@ -258,6 +260,16 @@ def make_sample(rng: np.random.Generator, out_w: int = 120, out_h: int = 120,
         # encodable at all): fall back to letting segno choose.
         matrix, ver, ecc = qr_matrix(payload, error=error, version=None)
 
+    # `edge_margin_px` / `min_centers_in_frame` control how close to the frame
+    # boundary a capstone may sit.  The defaults keep all three centres at
+    # least 2 px inside, which is right for a clean corpus -- but it means the
+    # model never sees a centre in the outermost 2 px, and measured, that gap
+    # is sharp: recall on a capstone whose centre sits exactly on the boundary
+    # collapses to 0.17 while a centre half a module inside still scores 0.76.
+    # Pass edge_margin_px=0 and min_centers_in_frame=2 to include clipped
+    # capstones; the target encoder already skips centres it cannot represent,
+    # so partial supervision needs nothing else.
+    #
     # A version-V code is 17+4V modules wide, so the requested module size and
     # the frame size are not independent: at 8 px per module a v3 code is
     # 232 px across and cannot fit in a 120 px frame at all.  Cap the scale by
@@ -284,8 +296,10 @@ def make_sample(rng: np.random.Generator, out_w: int = 120, out_h: int = 120,
         cand = random_pose(rng, out_w, out_h, (lo, hi), max_tilt_deg)
         h = pose_homography(ver, cand)
         c = apply_h(h, pdp_centers_module(ver))
-        ok = ((c[:, 0] >= 2).all() and (c[:, 0] <= out_w - 3).all()
-              and (c[:, 1] >= 2).all() and (c[:, 1] <= out_h - 3).all())
+        mg = float(edge_margin_px)
+        in_frame = ((c[:, 0] >= mg) & (c[:, 0] <= out_w - 1 - mg)
+                    & (c[:, 1] >= mg) & (c[:, 1] <= out_h - 1 - mg))
+        ok = bool(in_frame.sum() >= min_centers_in_frame)
         if ok and require_full_symbol:
             q = apply_h(h, code_quad_module(ver))
             ok = ((q[:, 0] >= 1).all() and (q[:, 0] <= out_w - 2).all()

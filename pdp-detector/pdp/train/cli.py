@@ -30,7 +30,29 @@ from .loop import TrainConfig, train
 
 
 def synth_factory(rng, out_w, out_h, version_range=(1, 10),
-                  module_px_range=(1.5, 8.0), max_tilt_deg=60.0):
+                  module_px_range=(1.5, 8.0), max_tilt_deg=60.0,
+                  edge_frac=0.0):
+    """Synthetic sample factory.
+
+    `edge_frac` of frames are drawn with the boundary constraint relaxed, so
+    capstones may sit on or just past the frame edge with their 7x7 block
+    clipped.  Without this the model never sees a centre in the outermost 2 px
+    and fails sharply there -- measured recall drops from 0.76 half a module
+    inside the edge to 0.17 exactly on it.
+    """
+    if edge_frac > 0.0 and rng.random() < edge_frac:
+        # margin 0, and still all three centres in frame.  Letting centres fall
+        # *outside* is actively harmful: the target encoder cannot represent
+        # them, so that capstone silently becomes background in the heatmap and
+        # the model is trained that a half-visible capstone is nothing to
+        # report -- the opposite of what the edge case needs.  Measured, a
+        # fine-tune allowing 1.5 px of overhang moved recall at a
+        # centre-on-boundary from 0.17 only to 0.27.
+        return make_sample(rng, out_w=out_w, out_h=out_h,
+                           version_range=version_range,
+                           module_px_range=module_px_range,
+                           max_tilt_deg=max_tilt_deg,
+                           edge_margin_px=0.0, min_centers_in_frame=3)
     return make_sample(rng, out_w=out_w, out_h=out_h,
                        version_range=version_range,
                        module_px_range=module_px_range,
@@ -97,6 +119,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--test-frac", type=float, default=0.15)
     ap.add_argument("--out", type=Path, default=Path("runs/exp"))
     ap.add_argument("--sigma", type=float, default=1.0)
+    ap.add_argument("--edge-frac", type=float, default=0.15,
+                    help="fraction of synthetic frames with capstones clipped "
+                         "by the frame boundary (0 to disable)")
+    ap.add_argument("--resume", type=Path, default=None,
+                    help="checkpoint to fine-tune from")
     ap.add_argument("--log-every", type=int, default=10)
     return ap
 
@@ -174,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
     enc = TargetEncoder.for_model(cfg_model, sigma=args.sigma)
     common = dict(encoder=enc, degrade_cfg=DegradeConfig(),
-                  synth_factory=partial(synth_factory))
+                  synth_factory=partial(synth_factory, edge_frac=args.edge_frac))
     tr = PDPDataset([s for i, s in enumerate(specs)
                      if i not in val_idx and i not in test_idx],
                     augment=True, seed=args.seed,
@@ -185,6 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\ntrain {len(tr)}  val {len(va)}")
 
     model = build(args.preset)
+    if args.resume is not None:
+        import torch
+
+        model.load_state_dict(torch.load(args.resume, map_location="cpu",
+                                         weights_only=False)["model"])
+        print(f"resumed from {args.resume}")
     tcfg = TrainConfig(
         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
         num_workers=args.workers, seed=args.seed, device=args.device,
