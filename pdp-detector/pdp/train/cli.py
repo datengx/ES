@@ -34,25 +34,42 @@ def synth_factory(rng, out_w, out_h, version_range=(1, 10),
                   edge_frac=0.0):
     """Synthetic sample factory.
 
-    `edge_frac` of frames are drawn with the boundary constraint relaxed, so
-    capstones may sit on or just past the frame edge with their 7x7 block
-    clipped.  Without this the model never sees a centre in the outermost 2 px
-    and fails sharply there -- measured recall drops from 0.76 half a module
-    inside the edge to 0.17 exactly on it.
+    `edge_frac` of frames come from `edge_cases.make_edge_sample`, which
+    *places* a capstone at a sampled distance from a frame edge rather than
+    merely permitting it.  That distinction turned out to matter: simply
+    relaxing make_sample's boundary rejection moved measured recall on a
+    centre-on-the-boundary capstone from 0.17 only to 0.24, because the pose
+    sampler centres codes in the frame and almost never lands a centre in the
+    outermost pixel by chance.  Forcing the placement is what actually covers
+    the case.
+
+    Distances are sampled in [0, 3.5] modules, biased toward zero, and never
+    negative.  The bias matters: sampling uniformly puts only ~14% of edge
+    frames within half a module of the boundary, which at a 35% edge fraction
+    is 5% of the corpus -- too thin to move the case that actually fails.
+    Squaring the uniform draw roughly triples that.
+
+    Never negative because a centre outside the frame has no cell in the
+    heatmap: the encoder drops it, so that capstone silently becomes
+    background and the frame teaches that a half-visible capstone is nothing
+    to report.
     """
+    from ..datagen.edge_cases import make_edge_sample
+
     if edge_frac > 0.0 and rng.random() < edge_frac:
-        # margin 0, and still all three centres in frame.  Letting centres fall
-        # *outside* is actively harmful: the target encoder cannot represent
-        # them, so that capstone silently becomes background in the heatmap and
-        # the model is trained that a half-visible capstone is nothing to
-        # report -- the opposite of what the edge case needs.  Measured, a
-        # fine-tune allowing 1.5 px of overhang moved recall at a
-        # centre-on-boundary from 0.17 only to 0.27.
-        return make_sample(rng, out_w=out_w, out_h=out_h,
-                           version_range=version_range,
-                           module_px_range=module_px_range,
-                           max_tilt_deg=max_tilt_deg,
-                           edge_margin_px=0.0, min_centers_in_frame=3)
+        # Reject placements that push another capstone off-frame.  Those
+        # centres cannot be encoded, so that capstone becomes background and
+        # the frame teaches the opposite of what it is meant to.
+        for _ in range(12):
+            s = make_edge_sample(
+                rng, float(3.5 * rng.random() ** 2), out_w=out_w, out_h=out_h,
+                version=int(rng.integers(version_range[0],
+                                         min(version_range[1], 6) + 1)),
+                module_px=float(rng.uniform(*module_px_range)),
+                max_tilt_deg=min(max_tilt_deg, 35.0),
+            )
+            if s.inside(out_w, out_h).all():
+                return s
     return make_sample(rng, out_w=out_w, out_h=out_h,
                        version_range=version_range,
                        module_px_range=module_px_range,

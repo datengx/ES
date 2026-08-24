@@ -206,3 +206,48 @@ def test_relaxed_margin_moves_centres_to_the_boundary():
 
     assert min(strict_min) >= 2.0 - 1e-6, "default must keep centres >=2 px in"
     assert min(relaxed_min) < 1.0, "relaxed must reach the boundary"
+
+
+def test_synth_factory_edge_branch_places_centres_at_the_boundary():
+    """Relaxing make_sample's rejection is not enough to cover the edge case.
+
+    The pose sampler centres codes in the frame, so a capstone centre lands in
+    the outermost pixel only by accident: a fine-tune on the relaxed generator
+    moved measured recall at a centre-on-the-boundary from 0.17 to only 0.24.
+    The edge branch places capstones there explicitly instead.
+    """
+    from functools import partial
+
+    from pdp.train.cli import synth_factory
+
+    rng = np.random.default_rng(0)
+    edge = partial(synth_factory, edge_frac=1.0)
+    plain = partial(synth_factory, edge_frac=0.0)
+
+    def min_border_modules(s):
+        """Distance to the nearest border in MODULES -- the unit the placement
+        is sampled in.  Measuring it in pixels conflates edge distance with
+        module size and makes the threshold meaningless."""
+        c = s.centers
+        px = float(np.min([c[:, 0].min(), c[:, 1].min(),
+                           119 - c[:, 0].max(), 119 - c[:, 1].max()]))
+        return px / max(1e-6, s.module_px)
+
+    e = [edge(rng, 120, 120) for _ in range(120)]
+    p = [plain(rng, 120, 120) for _ in range(120)]
+
+    # Every centre must stay representable, or that capstone silently trains
+    # as background.
+    for s in e:
+        assert (s.centers >= 0).all() and (s.centers <= 119).all()
+
+    e_min = np.array([min_border_modules(s) for s in e])
+    p_min = np.array([min_border_modules(s) for s in p])
+
+    # The hard end -- within half a module of the boundary -- must be well
+    # represented, not merely reachable.
+    assert np.mean(e_min < 0.5) > 0.25, (
+        f"edge branch put only {np.mean(e_min < 0.5):.2f} of centres within "
+        f"half a module of the boundary")
+    assert np.mean(e_min < 1.5) > 0.5
+    assert np.mean(p_min < 0.5) < 0.05
