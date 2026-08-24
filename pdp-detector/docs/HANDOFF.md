@@ -17,7 +17,7 @@ That makes the scoreboard short:
 | output | metric | status |
 |---|---|---|
 | capstone centre | recall @ 2 px, centre error px | **working** (see below) |
-| capstone corners | corner error px | **NOT working yet** -- see Open problems |
+| capstone corners | corner error px | **NOT working** -- failed twice, see Open problems |
 | how many capstones | variable-count decode at a score threshold | working |
 | false positives | detections/frame on negatives | working |
 
@@ -72,31 +72,59 @@ input. `docs/model_budget.md` has the full argument.
 
 ## Open problems, in priority order
 
-**1. The corner head does not work yet.** It is fully implemented and plumbed
--- config flag, encoder, loss term, decoder, presets `a53c` / `rf120c`, tests
--- but the first trained head collapsed toward the centre: median predicted
-corner radius 4.98 px against 12.48 px true, giving an ordered corner error of
-12.65 px versus a 12.48 px baseline for placing every corner *on* the centre.
-Worse than predicting nothing.
+**1. The corner head does not work.** It is fully implemented and plumbed --
+config flag, encoder, loss term, decoder, presets `a53c` / `rf120c`, tests --
+and it has now failed twice. Centres are unaffected and remain good
+(p50 0.44-0.47 px in the same runs).
 
-Diagnosis: I set the corner loss weight to 0.15 to stop the term (targets 1-10
-cells) dominating the centre offset (+-0.5), which starved it instead. A
-best-of-8 dihedral-ordering check only improves 12.65 to 8.97 px, so corner
-*ordering* is a secondary effect and magnitude collapse is the primary one.
+| attempt | corner loss weight | targets | predicted radius | true | corner err p50 |
+|---|---|---|---|---|---|
+| 1 | 0.15 | raw cells | 4.98 px | 12.48 | 12.65 px |
+| 2 | 1.0 | normalised by 4 cells | 6.20 px | 12.37 | 12.69 px |
+| baseline: put every corner *on* the centre | | | 0 | | 12.37 px |
 
-Fix applied but **not yet validated**: corner targets are divided by a nominal
-4-cell radius in the encoder so they share the centre offset's numeric range,
-and the loss weight is back to 1.0. A retrain was in flight when this was
-written. Re-run `corner_acc` (below) and expect the predicted radius to track
-the true one before believing anything.
+Both attempts land on the baseline, i.e. no better than predicting nothing.
 
-If it still collapses, the next things to try, in order:
-- Train the corner head from scratch rather than warm-starting a trunk that
-  was optimised for centres only -- the trunk may not encode local scale.
-- Predict log-radius and orientation instead of raw offsets.
-- Supervise corners on a 3x3 neighbourhood rather than the peak cell alone.
-- Accept image-space corner ordering and assign to module-space indices
-  afterwards using the three centres.
+Two hypotheses were tested and **both eliminated**:
+
+* *Corner ordering.* Corners are supervised in module-space order, which asks
+  the network to infer symbol orientation. Scoring the best of all 8 dihedral
+  orderings only improves 12.65 -> 8.97 px, so ordering is secondary.
+* *Loss weight.* Raising 0.15 -> 1.0 and normalising the target moved the
+  predicted radius 4.98 -> 6.20 px and no further. `loss_cor` plateaus at 0.378
+  from epoch 6 of 24 and does not move again.
+
+The remaining evidence points at **the trunk not encoding local scale**.
+Bucketing by true radius, the predicted radius barely tracks it:
+
+| true radius | n | true p50 | pred p50 | ratio |
+|---|---|---|---|---|
+| 0-9 px | 256 | 8.88 | 4.92 | 0.55 |
+| 9-12 px | 766 | 10.09 | 5.74 | 0.57 |
+| 12-15 px | 152 | 12.98 | 6.06 | 0.47 |
+| 15-18 px | 21 | 15.64 | 6.77 | 0.43 |
+
+correlation(true, pred) = 0.247. Not a constant -- predicted std 2.03 px
+against a true 1.72 px -- but only weakly coupled to the truth, and shrunk by
+roughly half everywhere.
+
+Next things to try, in order:
+
+1. **A 3x3 corner head instead of 1x1.** This is the most likely fix and was
+   not tried. Module scale is an inherently *spatial* property, and a 1x1 conv
+   is a per-cell linear readout that cannot aggregate any neighbourhood to
+   measure it. Cost: 48x8x9x900 = 3.1 MMAC on rf120, or 1.04 MMAC on a53
+   (+16% there, which is real but affordable).
+2. **Train from scratch rather than warm-starting.** Both attempts started
+   from a trunk optimised for centre detection only, which had no reason to
+   represent scale, and 24 epochs at lr 1.5e-3 did not make it.
+3. **Predict log-radius and orientation** instead of four raw offsets, so the
+   scale is one scalar the head can regress rather than eight coupled ones.
+4. **Supervise on a 3x3 neighbourhood** rather than the peak cell alone, for
+   more gradient per capstone.
+
+Reproduce with `PDP_CKPT=... PDP_PRESET=rf120c python scripts/corner_acc.py`,
+and read the RADIUS columns before the error columns.
 
 **2. A capstone centre exactly on the frame boundary.** Recall 0.30 after
 training with capstones explicitly placed at the boundary, up from 0.17. Every
