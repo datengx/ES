@@ -60,9 +60,9 @@ better than the detector it backs up.
 
 | preset | dilations | MMAC | params | RF px | 1 thr | 4 thr | budget | RF target |
 |---|---|---|---|---|---|---|---|---|
-| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 9.5 ms | 2.80 ms | ✗ | ✗ |
-| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 13.1 ms | 3.59 ms | ✗ | ✓ |
-| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.4 ms** | **2.09 ms** | ✓ | ✓ |
+| `spec` (default) | (1,1,2,3) | 43.68 | 48,531 | 60 | 9.5 ms | 2.68 ms | ✗ | ✗ |
+| `rf120` | (1,2,4,8) | 43.68 | 48,531 | 124 | 13.0 ms | 3.61 ms | ✗ | ✓ |
+| `tiny` | (1,2,4,8) | 22.38 | 24,867 | 124 | **6.4 ms** | **2.05 ms** | ✓ | ✓ |
 
 Host reference timings (Xeon 2.8 GHz), useful only for comparing presets — not
 A53 numbers. The NEON path is cross-compiled and validated separately

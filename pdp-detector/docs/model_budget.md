@@ -110,14 +110,34 @@ Reference C, `-O3`, no `-ffast-math`. Best-of-400 frames on a Xeon @ 2.8 GHz
 with 4 cores. Threading splits by output channel; parity with PyTorch holds at
 every thread count (`test_threading_does_not_change_results`).
 
-| preset | MMAC | 1 thread | 2 threads | 4 threads | scaling |
-|---|---|---|---|---|---|
-| `spec` | 43.68 | 9.48 ms | 4.88 ms | **2.80 ms** | 3.38x |
-| `rf120` | 43.68 | 13.10 ms | 6.62 ms | **3.59 ms** | 3.65x |
-| `tiny` | 22.38 | 6.41 ms | 3.35 ms | **2.09 ms** | 3.07x |
+| preset | MMAC | 1 thread | 4 threads | scaling |
+|---|---|---|---|---|
+| `spec` | 43.68 | 9.54 ms | **2.68 ms** | 3.6x |
+| `rf120` | 43.68 | 12.96 ms | **3.61 ms** | 3.6x |
+| `tiny` | 22.38 | 6.42 ms | **2.05 ms** | 3.1x |
 
 These are a *relative* measure between presets and a check that threading
-works. They are not A53 numbers and must not be quoted as such.
+works. They are not A53 numbers and must not be quoted as such. Run-to-run
+spread on a shared host is roughly +-5%, so treat the last digit as noise.
+
+### The thread pool had a one-in-five deadlock
+
+Worth recording, because it passed a test. The first pool had workers latch a
+shared generation counter at start-up and wait for it to change. That races
+with dispatch: a worker not yet scheduled when the first job was posted
+recorded that generation as already seen, never ran the job, and the main
+thread waited forever for its pending count to reach zero -- all four threads
+blocked on futexes.
+
+Measured, it hung **24 of 120 launches**, and passed a single-run test
+cleanly, which is exactly why it got committed. Each worker now waits on its
+own slot flag, which has no start-up state to get wrong: whenever the thread
+is finally scheduled the flag is either set or not, and the same predicate
+handles both. 360 launches across 2, 4 and 8 threads complete cleanly.
+
+`test_thread_pool_does_not_deadlock` launches the runtime 40 times with a
+timeout, because the race lives in thread start-up and needs many *process*
+launches to surface, not many iterations inside one.
 
 ### The kernel is not close to peak
 

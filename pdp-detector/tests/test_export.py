@@ -265,3 +265,35 @@ def test_threading_does_not_change_results(parity_binary, tmp_path, threads):
         ref = f(torch.from_numpy(x)).numpy()
     got = load_tensor(out, ref.shape)
     assert np.abs(ref - got).max() < 2e-4
+
+
+def test_thread_pool_does_not_deadlock(parity_binary, tmp_path):
+    """Launch the threaded runtime repeatedly and require every run to finish.
+
+    A concurrency test that runs once proves nothing.  The dispatch race this
+    guards against -- workers latching a shared generation counter at start-up
+    and missing the first job -- hung roughly one launch in five, and passed a
+    single-run test cleanly.  The race lives in thread start-up, so it needs
+    many *process* launches to surface, not many iterations inside one.
+    """
+    f = fold_model(trained_ish("tiny"))
+    blob = tmp_path / "m.bin"
+    export_blob(f, blob)
+
+    x = np.random.default_rng(2).random((2, 1, 120, 120), dtype=np.float32)
+    save_tensor(x, tmp_path / "in.f32")
+
+    launches, hung = 40, []
+    for i in range(launches):
+        try:
+            r = subprocess.run(
+                [str(parity_binary), str(blob), str(tmp_path / "in.f32"),
+                 str(tmp_path / f"out{i}.f32"), "2", "4"],
+                capture_output=True, timeout=20, check=False)
+            if r.returncode != 0:
+                hung.append(f"launch {i}: rc={r.returncode}")
+        except subprocess.TimeoutExpired:
+            hung.append(f"launch {i}: TIMED OUT (deadlock)")
+
+    assert not hung, (f"{len(hung)}/{launches} threaded launches failed:\n  "
+                      + "\n  ".join(hung[:10]))

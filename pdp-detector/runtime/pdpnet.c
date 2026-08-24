@@ -413,6 +413,7 @@ typedef struct {
     const float *src;
     float *dst;
     uint32_t h, w, oc_begin, oc_end;
+    int ready;                 /* 1 = this slot has work its owner has not taken */
 } pdpnet_job;
 
 struct pdpnet_pool {
@@ -420,7 +421,7 @@ struct pdpnet_pool {
     pthread_mutex_t mutex;
     pthread_cond_t work_ready, work_done;
     pdpnet_job jobs[PDPNET_MAX_THREADS];
-    int n_threads, generation, n_pending, shutdown;
+    int n_threads, n_pending, shutdown;
 };
 
 typedef struct { pdpnet_pool *pool; int id; } pdpnet_worker_arg;
@@ -429,22 +430,28 @@ static void *pdpnet_worker(void *arg)
 {
     pdpnet_worker_arg *wa = (pdpnet_worker_arg *)arg;
     pdpnet_pool *p = wa->pool;
-    int id = wa->id, seen;
+    int id = wa->id;
 
     free(wa);
-    pthread_mutex_lock(&p->mutex);
-    seen = p->generation;
-    pthread_mutex_unlock(&p->mutex);
 
+    /* Each worker waits on its OWN slot flag.  An earlier version had workers
+     * latch a shared generation counter at start-up and wait for it to
+     * change; that races with dispatch -- a worker not yet scheduled when the
+     * first job was posted would record that generation as already seen, skip
+     * the job, and the main thread would wait forever for n_pending to reach
+     * zero.  A per-slot flag has no start-up state to get wrong: whenever the
+     * worker is finally scheduled, the flag is either already set or not yet,
+     * and both are handled by the same predicate.
+     */
     for (;;) {
         pdpnet_job job;
 
         pthread_mutex_lock(&p->mutex);
-        while (p->generation == seen && !p->shutdown)
+        while (!p->shutdown && !p->jobs[id].ready)
             pthread_cond_wait(&p->work_ready, &p->mutex);
         if (p->shutdown) { pthread_mutex_unlock(&p->mutex); return NULL; }
-        seen = p->generation;
         job = p->jobs[id];
+        p->jobs[id].ready = 0;
         pthread_mutex_unlock(&p->mutex);
 
         if (job.oc_end > job.oc_begin)
@@ -467,7 +474,6 @@ int pdpnet_set_threads(pdpnet *net, int n)
         pdpnet_pool *old = net->pool;
         pthread_mutex_lock(&old->mutex);
         old->shutdown = 1;
-        old->generation++;
         pthread_cond_broadcast(&old->work_ready);
         pthread_mutex_unlock(&old->mutex);
         for (i = 1; i < old->n_threads; ++i)
@@ -525,9 +531,9 @@ static void pdpnet_layer_run(pdpnet *net, const pdpnet_layer *l,
         p->jobs[i].layer = l; p->jobs[i].src = src; p->jobs[i].dst = dst;
         p->jobs[i].h = net->feat_h; p->jobs[i].w = net->feat_w;
         p->jobs[i].oc_begin = b; p->jobs[i].oc_end = e;
+        p->jobs[i].ready = (i > 0);      /* slot 0 belongs to the caller */
     }
     p->n_pending = p->n_threads - 1;
-    p->generation++;
     pthread_cond_broadcast(&p->work_ready);
     pthread_mutex_unlock(&p->mutex);
 
