@@ -91,8 +91,12 @@ Two hypotheses were tested and **both eliminated**:
   the network to infer symbol orientation. Scoring the best of all 8 dihedral
   orderings only improves 12.65 -> 8.97 px, so ordering is secondary.
 * *Loss weight.* Raising 0.15 -> 1.0 and normalising the target moved the
-  predicted radius 4.98 -> 6.20 px and no further. `loss_cor` plateaus at 0.378
-  from epoch 6 of 24 and does not move again.
+  predicted radius 4.98 -> 6.20 px and no further.
+* *Undertraining.* The second run went the full 24 epochs. `loss_cor` sits at
+  0.376-0.387 from epoch 6 to epoch 24 -- flat, not slowly converging. The
+  final checkpoint's radius ratio drifts to 0.62 (7.71 px against 12.37) while
+  its corner error stays at 13.1 px, still above the 12.37 px
+  corners-on-the-centre baseline. More epochs is not the answer.
 
 The remaining evidence points at **the trunk not encoding local scale**.
 Bucketing by true radius, the predicted radius barely tracks it:
