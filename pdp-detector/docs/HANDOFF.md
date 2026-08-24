@@ -3,6 +3,24 @@
 State of the project, what is trustworthy, and what to do next. Written for
 picking this up in a fresh session on a desktop machine.
 
+## What this delivers, and where it stops
+
+**Scope: detect capstone CENTRES and CORNERS accurately. Nothing downstream.**
+
+The consumer is an existing decoder that does its own code-region detection
+and grid sampling from these points. Homography fitting, rectification and
+decoding are *not* this project's job -- `pdp/eval/decode_rate.py` exists only
+as a sanity metric and should not drive design decisions.
+
+That makes the scoreboard short:
+
+| output | metric | status |
+|---|---|---|
+| capstone centre | recall @ 2 px, centre error px | **working** (see below) |
+| capstone corners | corner error px | **NOT working yet** -- see Open problems |
+| how many capstones | variable-count decode at a score threshold | working |
+| false positives | detections/frame on negatives | working |
+
 ## Get it running
 
 ```bash
@@ -51,6 +69,40 @@ cascade means this only runs on frames classical already failed, so `tiny` at
 14 ms still averages 0.7 ms/frame at a 95% classical hit rate), then int8
 (~2x on ARMv8.0, no `SDOT`), then kernel optimisation, then shrinking the
 input. `docs/model_budget.md` has the full argument.
+
+## Open problems, in priority order
+
+**1. The corner head does not work yet.** It is fully implemented and plumbed
+-- config flag, encoder, loss term, decoder, presets `a53c` / `rf120c`, tests
+-- but the first trained head collapsed toward the centre: median predicted
+corner radius 4.98 px against 12.48 px true, giving an ordered corner error of
+12.65 px versus a 12.48 px baseline for placing every corner *on* the centre.
+Worse than predicting nothing.
+
+Diagnosis: I set the corner loss weight to 0.15 to stop the term (targets 1-10
+cells) dominating the centre offset (+-0.5), which starved it instead. A
+best-of-8 dihedral-ordering check only improves 12.65 to 8.97 px, so corner
+*ordering* is a secondary effect and magnitude collapse is the primary one.
+
+Fix applied but **not yet validated**: corner targets are divided by a nominal
+4-cell radius in the encoder so they share the centre offset's numeric range,
+and the loss weight is back to 1.0. A retrain was in flight when this was
+written. Re-run `corner_acc` (below) and expect the predicted radius to track
+the true one before believing anything.
+
+If it still collapses, the next things to try, in order:
+- Train the corner head from scratch rather than warm-starting a trunk that
+  was optimised for centres only -- the trunk may not encode local scale.
+- Predict log-radius and orientation instead of raw offsets.
+- Supervise corners on a 3x3 neighbourhood rather than the peak cell alone.
+- Accept image-space corner ordering and assign to module-space indices
+  afterwards using the three centres.
+
+**2. A capstone centre exactly on the frame boundary.** Recall 0.30 after
+training with capstones explicitly placed at the boundary, up from 0.17. Every
+other edge distance is fine (0.84-0.93 at 0.5 to 3.5 modules). Likely
+structural: a centre at x=0 has half its Gaussian splat outside the grid, so
+the honest fix is a small border pad on the feature map, not more data.
 
 ## What is actually verified
 

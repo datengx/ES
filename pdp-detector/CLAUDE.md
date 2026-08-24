@@ -4,6 +4,11 @@ Neural detector for QR Position Detection Patterns (finder patterns,
 "capstones") at 120x120 input, deployed as a fallback behind an existing
 classical rule-based detector.
 
+**Scope: output capstone CENTRES and CORNERS. Nothing downstream.** An
+existing decoder consumes those points and does its own region detection and
+grid sampling. Homography fitting and decoding are not this project's job --
+`pdp/eval/decode_rate.py` is a sanity metric only and must not drive design.
+
 **Target: a SINGLE Cortex-A53 core @ 1.6 GHz, 5 ms.** Not four cores. This is
 the binding constraint and it invalidates the plan's ~25 MMAC budget, which
 assumes four. See `docs/model_budget.md`.
@@ -38,8 +43,14 @@ python -m pdp.model.macs       # cost + receptive field for every preset
   with `TargetEncoder.for_model(cfg)`, never the bare constructor — a stride-8
   model against a stride-4 encoder learns targets wrong by 2x and reports a
   plausible loss. Pinned by `test_encoder_and_decoder_agree_on_stride`.
-- **The model predicts capstone CENTRES.** `corners` in the schema is
-  metadata. Centres are rotation-invariant and survive blur; corners do not.
+- **Centres and corners are separate heads with separate failure modes.**
+  Centres work; the corner head is unvalidated (see docs/HANDOFF.md, Open
+  problems). Check the predicted corner RADIUS before its error -- a collapsed
+  head sits at the "all corners on the centre" baseline and reads as merely
+  inaccurate.
+- **`TargetEncoder.corner_scale` and `decode.CORNER_SCALE` must match.**
+  Corner targets are normalised by a nominal radius; the decoder multiplies it
+  back. They are not linked in code.
 - **Degrade after downscaling.** Blur radii and noise sigmas are in
   target-resolution pixels.
 - **Don't trust a concurrency test that ran once.** The thread pool shipped
