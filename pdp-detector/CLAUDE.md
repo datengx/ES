@@ -43,14 +43,15 @@ python -m pdp.model.macs       # cost + receptive field for every preset
   with `TargetEncoder.for_model(cfg)`, never the bare constructor — a stride-8
   model against a stride-4 encoder learns targets wrong by 2x and reports a
   plausible loss. Pinned by `test_encoder_and_decoder_agree_on_stride`.
-- **Centres and corners are separate heads with separate failure modes.**
-  Centres work; the corner head is unvalidated (see docs/HANDOFF.md, Open
-  problems). Check the predicted corner RADIUS before its error -- a collapsed
-  head sits at the "all corners on the centre" baseline and reads as merely
-  inaccurate.
-- **`TargetEncoder.corner_scale` and `decode.CORNER_SCALE` must match.**
-  Corner targets are normalised by a nominal radius; the decoder multiplies it
-  back. They are not linked in code.
+- **Corners come from `pdp/corner_refine.py`, not the network head.** The
+  network gives centres; the refiner recovers corners classically from a crop
+  around each one (p50 0.12 px). The learned corner head failed twice and the
+  presets `a53c` / `rf120c` exist only so that work is not repeated blind --
+  see docs/HANDOFF.md before retrying it.
+- **The refiner's residual gate returns `None` on failure.** Do not "helpfully"
+  return the corners anyway; that silently reintroduced a 10 px p90.
+- **`TargetEncoder.corner_scale` and `decode.CORNER_SCALE` must match** if the
+  learned head is ever revisited. They are not linked in code.
 - **Degrade after downscaling.** Blur radii and noise sigmas are in
   target-resolution pixels.
 - **Don't trust a concurrency test that ran once.** The thread pool shipped

@@ -17,7 +17,7 @@ That makes the scoreboard short:
 | output | metric | status |
 |---|---|---|
 | capstone centre | recall @ 2 px, centre error px | **working** (see below) |
-| capstone corners | corner error px | **NOT working** -- failed twice, see Open problems |
+| capstone corners | corner error px | **working, via refinement** -- p50 0.12 px, see below |
 | how many capstones | variable-count decode at a score threshold | working |
 | false positives | detections/frame on negatives | working |
 
@@ -72,63 +72,58 @@ input. `docs/model_budget.md` has the full argument.
 
 ## Open problems, in priority order
 
-**1. The corner head does not work.** It is fully implemented and plumbed --
-config flag, encoder, loss term, decoder, presets `a53c` / `rf120c`, tests --
-and it has now failed twice. Centres are unaffected and remain good
-(p50 0.44-0.47 px in the same runs).
+**1. Corners come from a refinement stage, not the network head.** The
+learned corner head failed twice and has been superseded -- keep reading only
+if you are tempted to retry it.
 
-| attempt | corner loss weight | targets | predicted radius | true | corner err p50 |
-|---|---|---|---|---|---|
-| 1 | 0.15 | raw cells | 4.98 px | 12.48 | 12.65 px |
-| 2 | 1.0 | normalised by 4 cells | 6.20 px | 12.37 | 12.69 px |
-| baseline: put every corner *on* the centre | | | 0 | | 12.37 px |
+`pdp/corner_refine.py` takes a detected centre and recovers the four corners
+from local image evidence:
 
-Both attempts land on the baseline, i.e. no better than predicting nothing.
+1. **Scale from the inner 3x3 block's area.** Area is invariant to rotation
+   and near-invariant to mild perspective, so `module ~ sqrt(area)/3` needs no
+   prior on orientation. Median error 6% of a module. This is precisely what
+   the 1x1 head could not do -- scale is a spatial property and a per-cell
+   linear readout has no neighbourhood to measure it from.
+2. **Ray-cast the ring's outer edge** in 64 directions, sub-pixel by
+   interpolating the threshold crossing.
+3. **Fit four sides and intersect them** -- independent lines, so perspective
+   survives, unlike a rotated-rect fit.
 
-Two hypotheses were tested and **both eliminated**:
+Measured end to end, seeded by the *network's* centre (not ground truth):
 
-* *Corner ordering.* Corners are supervised in module-space order, which asks
-  the network to infer symbol orientation. Scoring the best of all 8 dihedral
-  orderings only improves 12.65 -> 8.97 px, so ordering is secondary.
-* *Loss weight.* Raising 0.15 -> 1.0 and normalising the target moved the
-  predicted radius 4.98 -> 6.20 px and no further.
-* *Undertraining.* The second run went the full 24 epochs. `loss_cor` sits at
-  0.376-0.387 from epoch 6 to epoch 24 -- flat, not slowly converging. The
-  final checkpoint's radius ratio drifts to 0.62 (7.71 px against 12.37) while
-  its corner error stays at 13.1 px, still above the 12.37 px
-  corners-on-the-centre baseline. More epochs is not the answer.
-
-The remaining evidence points at **the trunk not encoding local scale**.
-Bucketing by true radius, the predicted radius barely tracks it:
-
-| true radius | n | true p50 | pred p50 | ratio |
+| severity | fit rate | centre p50 | corner p50 | corner p90 |
 |---|---|---|---|---|
-| 0-9 px | 256 | 8.88 | 4.92 | 0.55 |
-| 9-12 px | 766 | 10.09 | 5.74 | 0.57 |
-| 12-15 px | 152 | 12.98 | 6.06 | 0.47 |
-| 15-18 px | 21 | 15.64 | 6.77 | 0.43 |
+| 0.0 | 0.79 | 0.66 px | **0.122 px** | 1.94 px |
+| 0.3 | 0.82 | 0.68 px | 0.151 px | 2.31 px |
+| 0.6 | 0.68 | 0.62 px | 0.199 px | 1.36 px |
+| 0.9 | 0.52 | 0.58 px | 0.252 px | 1.42 px |
 
-correlation(true, pred) = 0.247. Not a constant -- predicted std 2.03 px
-against a true 1.72 px -- but only weakly coupled to the truth, and shrunk by
-roughly half everywhere.
+Against 12.7 px for the learned head, which never beat the trivial
+"put every corner on the centre" baseline.
 
-Next things to try, in order:
+Two things that mattered and are easy to undo by accident:
 
-1. **A 3x3 corner head instead of 1x1.** This is the most likely fix and was
-   not tried. Module scale is an inherently *spatial* property, and a 1x1 conv
-   is a per-cell linear readout that cannot aggregate any neighbourhood to
-   measure it. Cost: 48x8x9x900 = 3.1 MMAC on rf120, or 1.04 MMAC on a53
-   (+16% there, which is real but affordable).
-2. **Train from scratch rather than warm-starting.** Both attempts started
-   from a trunk optimised for centre detection only, which had no reason to
-   represent scale, and 24 epochs at lr 1.5e-3 did not make it.
-3. **Predict log-radius and orientation** instead of four raw offsets, so the
-   scale is one scalar the head can regress rather than eight coupled ones.
-4. **Supervise on a 3x3 neighbourhood** rather than the peak cell alone, for
-   more gradient per capstone.
+* **The quad is fitted from two seeds and the lower-residual one kept.** A
+  rotated-rect fit to the boundary points is sharper when the ring is fully
+  sampled but badly wrong when it is partial (p90 10.4 px); the inner block's
+  orientation is steadier but coarser (p50 0.30 px). Running both gives
+  p50 0.12 and p90 1.94.
+* **The residual gate returns `None`, not the bad fit.** An earlier version
+  handed the corners back anyway with a warning in `reason`, which is not a
+  gate. Good fits sit at 0.026 modules of residual, fits in error by more than
+  2 px at 0.117; gating at 0.08 is what takes p90 from 10.5 px to ~2 px.
 
-Reproduce with `PDP_CKPT=... PDP_PRESET=rf120c python scripts/corner_acc.py`,
-and read the RADIUS columns before the error columns.
+Remaining weakness: **fit rate falls to 0.52 at severity 0.9.** Those are
+reported as failures rather than returned wrong, so a caller can fall back,
+but recovering them is the obvious next improvement.
+
+*Why the learned head failed, so it is not retried blind:* predicted corner
+radius tracked the truth at correlation 0.247 and sat at ~half its true value.
+Three hypotheses were eliminated -- ordering (best-of-8 dihedral orderings
+improved 12.65 to only 8.97 px), loss weight (0.15 -> 1.0 plus normalised
+targets moved the radius 4.98 -> 6.20 px and no further), and undertraining
+(`loss_cor` flat from epoch 6 to 24). If you do retry it, a 3x3 head rather
+than 1x1 is the one untried idea.
 
 **2. A capstone centre exactly on the frame boundary.** Recall 0.30 after
 training with capstones explicitly placed at the boundary, up from 0.17. Every
