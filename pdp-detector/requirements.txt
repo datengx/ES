@@ -1,0 +1,12 @@
+# Pinned to major versions; the plan specifies Python 3.11, PyTorch 2.x, OpenCV 4.x.
+# NOTE: this project was developed and tested against OpenCV 5.0 as shipped by
+# opencv-python-headless; the QRCodeDetector API used here is stable across 4.x
+# and 5.x.
+numpy>=1.26,<3
+torch>=2.0,<3
+opencv-python-headless>=4.8
+pillow>=10
+segno>=1.6
+qrcode>=7.4
+zxing-cpp>=2.2
+pytest>=7.4

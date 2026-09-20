@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdp-detector"
+version = "0.1.0"
+description = "Neural PDP (QR finder pattern) detector for 120x120 embedded capture"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3",
+    "opencv-python-headless>=4.8",
+    "pillow>=10",
+    "segno>=1.6",
+    "zxing-cpp>=2.2",
+]
+
+[project.optional-dependencies]
+train = ["torch>=2.0,<3"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+qr-label = "pdp.labeler.cli:main"
+qc-overlay = "pdp.labeler.overlay:main"
+pdp-synth = "pdp.datagen.synth_cli:main"
+pdp-train = "pdp.train.cli:main"
+pdp-eval = "pdp.eval.cli:main"
+pdp-export = "pdp.export.cli:main"
+pdp-macs = "pdp.model.macs:main"
+
+[tool.setuptools.packages.find]
+include = ["pdp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

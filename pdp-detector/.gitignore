@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build artefacts
+*.o
+/runtime/pdpnet_parity
+
+# Run outputs -- anchored to the project root so they do not shadow the
+# `pdp/export` and `pdp/data` packages.
+/runs/
+/export/
+/qc/
+*.f32
+*.onnx
+*.pt
+
+# Corpus contents, but keep the directory structure.
+/data/raw/**
+/data/labels/**
+/data/splits/**
+!/data/**/.gitkeep
